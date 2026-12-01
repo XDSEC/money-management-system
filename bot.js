@@ -20,6 +20,9 @@ const WS_URL = process.env.BOT_WS_URL || DEFAULT_WS_URL;
 const TOKEN = process.env.BOT_TOKEN || '';
 const ENABLED = String(process.env.BOT_ENABLE ?? '1') !== '0';
 const RECONNECT_MAX = 30000;
+// 心跳：长时间无会话时连接可能被中间设备悄悄掐断（TCP 假死不会触发 close 事件），
+// 定期调用 get_status 探测，失败即主动断开并按退避重连。
+const HEARTBEAT_MS = 30000;
 
 function log(...args) { console.log('[bot]', ...args); }
 
@@ -86,6 +89,7 @@ module.exports = function startBot(services) {
   const sessions = new Map();
   const pending = new Map();
   let ws = null, connected = false, stopped = false, retry = 0, echoSeq = 0;
+  let reconnectTimer = null, heartbeatTimer = null;
 
   const isConnected = () => !!(connected && ws && ws.readyState === 1);
 
@@ -96,18 +100,29 @@ module.exports = function startBot(services) {
 
   function connect() {
     if (stopped || !ENABLED) return;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (ws) { const old = ws; ws = null; try { old.close(); } catch {} }
     let socket;
     try { socket = new WebSocket(withToken(WS_URL)); } catch { scheduleReconnect(); return; }
     ws = socket;
-    socket.addEventListener('open', () => { connected = true; retry = 0; log('已连接 OneBot:', WS_URL); });
+    socket.addEventListener('open', () => {
+      if (socket !== ws) return;
+      connected = true; retry = 0;
+      log('已连接 OneBot:', WS_URL);
+      startHeartbeat();
+    });
     socket.addEventListener('message', ev => {
+      if (socket !== ws) return;
       let raw = ev.data;
       if (typeof raw !== 'string') { try { raw = Buffer.from(raw).toString('utf8'); } catch { return; } }
       let msg; try { msg = JSON.parse(raw); } catch { return; }
       handle(msg);
     });
     socket.addEventListener('close', () => {
+      if (socket !== ws) return;
       connected = false;
+      stopHeartbeat();
+      failPending();
       if (!stopped) log('OneBot 连接断开，准备重连');
       scheduleReconnect();
     });
@@ -115,9 +130,51 @@ module.exports = function startBot(services) {
   }
 
   function scheduleReconnect() {
-    if (stopped || !ENABLED) return;
-    const ms = Math.min(RECONNECT_MAX, 1000 * Math.pow(2, Math.min(retry++, 4)));
-    setTimeout(connect, ms);
+    if (stopped || !ENABLED || reconnectTimer) return;
+    const base = Math.min(RECONNECT_MAX, 1000 * Math.pow(2, Math.min(retry, 4)));
+    retry++;
+    const ms = Math.round(base * (0.8 + Math.random() * 0.4));
+    log(`将在 ${(ms / 1000).toFixed(1)} 秒后重连 OneBot`);
+    reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, ms);
+    if (reconnectTimer.unref) reconnectTimer.unref();
+  }
+
+  function startHeartbeat() {
+    stopHeartbeat();
+    heartbeatTimer = setInterval(async () => {
+      if (!isConnected()) return;
+      try { await call('get_status', {}); }
+      catch (e) { log('OneBot 心跳失败，主动重连：' + e.message); forceReconnect(); }
+    }, HEARTBEAT_MS);
+    if (heartbeatTimer.unref) heartbeatTimer.unref();
+  }
+
+  function stopHeartbeat() {
+    if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+  }
+
+  // 假死连接不会触发 close，这里主动关闭；若 5 秒内连 close 事件都没来，直接丢弃并重连。
+  function forceReconnect() {
+    if (stopped) return;
+    const old = ws;
+    connected = false;
+    stopHeartbeat();
+    failPending();
+    try { old && old.close(); } catch {}
+    scheduleReconnect();
+    const timer = setTimeout(() => {
+      if (stopped || ws !== old) return;
+      ws = null;
+      scheduleReconnect();
+    }, 5000);
+    if (timer.unref) timer.unref();
+  }
+
+  function failPending() {
+    for (const [echo, p] of pending) {
+      clearTimeout(p.timer); pending.delete(echo);
+      p.reject(Error('OneBot 连接已断开'));
+    }
   }
 
   function call(action, params) {
@@ -247,7 +304,14 @@ module.exports = function startBot(services) {
 
   return {
     isConnected,
-    stop() { stopped = true; try { ws && ws.close(); } catch {} }
+    stop() {
+      stopped = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      stopHeartbeat();
+      failPending();
+      try { ws && ws.close(); } catch {}
+    }
   };
 };
 

@@ -10,7 +10,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 
-COPY server.js bot.js app.js index.html ./
+COPY server.js bot.js export.js app.js index.html ./
 
 # The app stores the SQLite database and uploaded receipts under /app/data.
 # The named volume inherits this ownership on first use.

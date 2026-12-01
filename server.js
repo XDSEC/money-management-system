@@ -29,6 +29,7 @@ if (KRATOS_ENABLE && !KRATOS_ENABLED) console.warn('[kratos] 缺少 KRATOS_PUBLI
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const startBot = require('./bot');
+const { attachmentPath, buildLedgerXlsx, streamZip } = require('./export');
 
 // PDF 预览依赖：优先使用二进制旁边的 vendor/，其次 node_modules/pdfjs-dist。
 const VENDOR_ROOTS = [path.join(BASE, 'vendor'), path.join(BASE, 'node_modules', 'pdfjs-dist')];
@@ -194,10 +195,41 @@ const server=http.createServer(async(req,res)=>{
   if(req.method==='PUT'&&url.pathname==='/api/bot/settings'){if(user.role!=='admin')return send(res,403,{error:'Admin required'});const b=await readBody(req);const list=[...new Set((Array.isArray(b.adminQqs)?b.adminQqs:[]).map(x=>String(x).trim()).filter(x=>/^\d{5,12}$/.test(x)))].slice(0,100);setSetting('bot.adminQqs',JSON.stringify(list));return send(res,200,{adminQqs:list});}
   if(req.method==='GET'&&url.pathname==='/api/ledger'){
    const from=url.searchParams.get('from')||'0000',to=url.searchParams.get('to')||'9999';
-   const rows=db.prepare('SELECT id FROM entries WHERE deleted=0 AND date>=? AND date<=? ORDER BY date DESC,created_at DESC').all(from,to).map(x=>entry(x.id));
+   // 分页参数：page 从 1 开始，pageSize 默认 20、限制在 1~200；统计始终按整个筛选区间计算。
+   const pageSize=Math.min(200,Math.max(1,Number.parseInt(url.searchParams.get('pageSize'),10)||20));
+   const total=db.prepare('SELECT count(*) n FROM entries WHERE deleted=0 AND date>=? AND date<=?').get(from,to).n;
+   const pages=Math.max(1,Math.ceil(total/pageSize));
+   const page=Math.min(pages,Math.max(1,Number.parseInt(url.searchParams.get('page'),10)||1));
+   const rows=db.prepare('SELECT id FROM entries WHERE deleted=0 AND date>=? AND date<=? ORDER BY date DESC,created_at DESC LIMIT ? OFFSET ?').all(from,to,pageSize,(page-1)*pageSize).map(x=>entry(x.id));
    const p=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE 0 END),0) income,COALESCE(SUM(CASE WHEN kind='expense' THEN amount_cents ELSE 0 END),0) expense FROM entries WHERE deleted=0 AND date>=? AND date<=?").get(from,to);
    const balance=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE -amount_cents END),0) n FROM entries WHERE deleted=0").get().n;
-   return send(res,200,{rows,balanceCents:balance,incomeCents:p.income,expenseCents:p.expense});
+   return send(res,200,{rows,balanceCents:balance,incomeCents:p.income,expenseCents:p.expense,total,page,pageSize,pages});
+  }
+  // 一键导出：ZIP 内含「账单.xlsx」（账单表 + 汇总表）与「附件」目录下的全部凭据。
+  if(req.method==='GET'&&url.pathname==='/api/export'){
+   if(user.role!=='admin')return send(res,403,{error:'Admin required'});
+   const from=url.searchParams.get('from')||'0000',to=url.searchParams.get('to')||'9999';
+   const rows=db.prepare('SELECT id FROM entries WHERE deleted=0 AND date>=? AND date<=? ORDER BY date ASC,created_at ASC').all(from,to).map(x=>entry(x.id));
+   const p=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE 0 END),0) income,COALESCE(SUM(CASE WHEN kind='expense' THEN amount_cents ELSE 0 END),0) expense FROM entries WHERE deleted=0 AND date>=? AND date<=?").get(from,to);
+   const balance=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE -amount_cents END),0) n FROM entries WHERE deleted=0").get().n;
+   const used=new Set(),files=[];
+   for(const e of rows){
+    // 跳过文件已丢失的凭据，保证 xlsx 里列出的路径与 ZIP 内容一致。
+    e.attachments=e.attachments.filter(a=>fs.existsSync(path.join(FILES,a.file))).map(a=>{
+     const base=attachmentPath(e,a);
+     let name=base,n=2;
+     while(used.has(name.toLowerCase())){const dot=base.lastIndexOf('.');name=dot>base.lastIndexOf('/')?`${base.slice(0,dot)}(${n})${base.slice(dot)}`:`${base}(${n})`;n++;}
+     used.add(name.toLowerCase());return {...a,zipName:name};
+    });
+    for(const a of e.attachments)files.push({name:a.zipName,path:path.join(FILES,a.file)});
+   }
+   const range={from:/^\d{4}-\d{2}-\d{2}$/.test(from)?from:'',to:/^\d{4}-\d{2}-\d{2}$/.test(to)?to:''};
+   const xlsx=await buildLedgerXlsx(rows,{...range,count:rows.length,incomeCents:p.income,expenseCents:p.expense,balanceCents:balance});
+   const ascii=`ledger${range.from?'-'+range.from:''}${range.to?'-'+range.to:''}.zip`;
+   const cn=`账单${range.from?'_'+range.from:''}${range.to?'_'+range.to:''}.zip`;
+   res.writeHead(200,{'content-type':'application/zip','content-disposition':`attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(cn)}`,'cache-control':'no-store','x-content-type-options':'nosniff'});
+   await streamZip(res,[{name:'账单.xlsx',data:xlsx},...files]);
+   return res.end();
   }
   if(req.method==='POST'&&url.pathname==='/api/entries'){
    if(user.role!=='admin')return send(res,403,{error:'Admin required'});const b=await readBody(req);
@@ -226,7 +258,7 @@ const server=http.createServer(async(req,res)=>{
   }
   if(req.method==='GET'&&url.pathname==='/api/audit'){const entryId=url.searchParams.get('entryId');const rows=db.prepare('SELECT a.id,a.entry_id entryId,a.action,a.by_user by,a.at,a.before_state before_state,a.after_state after_state,e.reason,e.kind,e.amount_cents,e.date FROM audit a LEFT JOIN entries e ON e.id=a.entry_id'+(entryId?' WHERE a.entry_id=?':'')+' ORDER BY a.id DESC').all(...(entryId?[entryId]:[]));return send(res,200,rows.map(a=>({id:a.id,entryId:a.entryId,action:a.action,by:a.by,at:a.at,before:a.before_state?JSON.parse(a.before_state):null,after:a.after_state?JSON.parse(a.after_state):null,reason:a.reason,kind:a.kind,amountCents:a.amount_cents,date:a.date})));}
   return send(res,404,{error:'Not found'});
- }catch(e){if(!res.headersSent)send(res,400,{error:e.message||'Request failed'});}
+ }catch(e){if(!res.headersSent)send(res,400,{error:e.message||'Request failed'});else try{res.destroy()}catch{}}
 });
 const bot=startBot({getAdmins:getBotAdmins,createEntryRecord,cents});
 const PORT=Number(process.env.PORT||3000);
