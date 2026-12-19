@@ -9,7 +9,7 @@ pipeline {
             steps {
                 sshagent(credentials: ['ledger-deploy']) {
                     sh '''
-                        rsync -az --delete "ssh -p ${DEPLOY_PORT}" \
+                        rsync -az --delete -e "ssh -p ${DEPLOY_PORT}" \
                           --exclude='.git' \
                           --exclude='node_modules' \
                           --exclude='.env' \
