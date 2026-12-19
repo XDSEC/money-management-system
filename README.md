@@ -8,6 +8,7 @@
 - 管理员可在凭据预览弹窗中重命名附件（仅修改文件名，扩展名保持不变），变更会记入操作记录
 - 可选：协会成员通过 Ory Kratos 统一账号登录查看（见下文）
 - 管理员可通过 QQ（OneBot v11）发送消息记账，连接断开或假死时自动重连
+- 协会成员登录后可在网页生成只读 Bearer Token，供 AI 助手通过接口查账
 
 ## 配置
 
@@ -45,6 +46,28 @@ node server.js
 - `附件/`：每笔账单一个子目录（`日期_事由_记录编号前缀`），存放原始凭据文件
 
 导出内容不包含已标记删除的记录；凭据文件若已在磁盘上丢失会被跳过。不需要安装任何第三方库。
+
+## AI 查账接口
+
+任何登录用户（管理员、查看账号、Kratos 成员）都可以在网页右上角点击「AI 查账」，生成只读的
+Bearer Token 并交给 AI 助手使用。令牌只显示一次，可设置有效期或设为长期有效，可随时在网页撤销；
+修改本地账号密码时，该账号已生成的令牌会一并失效。
+
+接口只读，使用请求头 `Authorization: Bearer <token>` 鉴权：
+
+- `GET /api/ai/help`：接口说明；`?format=markdown` 返回 Markdown 文本，便于直接提供给 AI
+- `GET /api/ai/ledger?from=YYYY-MM-DD&to=YYYY-MM-DD`：筛选期间全部未删除账单（按日期升序）、收支合计与当前结余
+- `GET /api/ai/entries/{id}`：单条账单详情（含凭据名称与操作历史）
+- `GET /api/ai/audit?entryId={id}&limit=100`：操作记录
+
+示例：
+
+```bash
+curl -H "Authorization: Bearer lgr_xxx" "https://ledger.example.com/api/ai/ledger?from=2026-01-01&to=2026-12-31"
+curl -H "Authorization: Bearer lgr_xxx" "https://ledger.example.com/api/ai/help?format=markdown"
+```
+
+金额以 `amountCents`（分，整数）和 `amountYuan`（元）同时给出；凭据附件仅提供元数据，不提供文件内容。
 
 ## 接入 Ory Kratos 统一账号登录（可选）
 

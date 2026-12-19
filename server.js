@@ -44,7 +44,9 @@ CREATE TABLE IF NOT EXISTS entries(id TEXT PRIMARY KEY,kind TEXT NOT NULL CHECK(
 CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY,entry_id TEXT NOT NULL REFERENCES entries(id),name TEXT NOT NULL,file TEXT NOT NULL,mime TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,entry_id TEXT NOT NULL,action TEXT NOT NULL,by_user TEXT NOT NULL,at TEXT NOT NULL,before_state TEXT,after_state TEXT);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS entries_date_idx ON entries(date);`);
+CREATE TABLE IF NOT EXISTS api_tokens(id TEXT PRIMARY KEY,user_key TEXT NOT NULL,owner_name TEXT NOT NULL,label TEXT NOT NULL DEFAULT '',token_hash TEXT NOT NULL UNIQUE,created_at TEXT NOT NULL,expires_at TEXT,revoked_at TEXT,last_used_at TEXT);
+CREATE INDEX IF NOT EXISTS entries_date_idx ON entries(date);
+CREATE INDEX IF NOT EXISTS api_tokens_user_idx ON api_tokens(user_key);`);
 function transaction(fn) { db.exec('BEGIN IMMEDIATE'); try { const v=fn(); db.exec('COMMIT'); return v; } catch(e) { db.exec('ROLLBACK'); throw e; } }
 const jsonPath = path.join(DATA, 'ledger.json');
 if (fs.existsSync(jsonPath) && db.prepare('SELECT count(*) n FROM users').get().n === 0) {
@@ -71,8 +73,8 @@ const kratosInvalid=new Map();
 let kratosInflight=0;
 function sessionUser(sess) {
   if(!sess) return null;
-  if(sess.userId){ const u=db.prepare('SELECT * FROM users WHERE id=?').get(sess.userId); return u?{id:u.id,name:u.name,role:u.role,via:'local'}:null; }
-  if(sess.kratos){ if(sess.kratos.expiresAt&&Date.now()>sess.kratos.expiresAt)return null; return {id:null,name:sess.kratos.name,role:'viewer',via:'kratos'}; }
+  if(sess.userId){ const u=db.prepare('SELECT * FROM users WHERE id=?').get(sess.userId); return u?{id:u.id,name:u.name,role:u.role,via:'local',key:'u:'+u.id}:null; }
+  if(sess.kratos){ if(sess.kratos.expiresAt&&Date.now()>sess.kratos.expiresAt)return null; return {id:null,name:sess.kratos.name,role:'viewer',via:'kratos',key:'k:'+(sess.kratos.id||sess.kratos.name)}; }
   return null;
 }
 function issueSession(res,payload) {
@@ -123,7 +125,7 @@ async function kratosAutoLogin(req,res) {
   const r=await kratosWhoami(token);
   if(r.state!=='valid')return null;
   issueSession(res,{kratos:r.who});
-  return {id:null,name:r.who.name,role:'viewer',via:'kratos'};
+  return {id:null,name:r.who.name,role:'viewer',via:'kratos',key:'k:'+r.who.id};
 }
 // v0.5.x 的登出不读 return_to，落点由 kratos.yml 的 logout.after.default_browser_return_url 决定。
 function kratosLogoutUrl() { return KRATOS_BROWSER_URL+KRATOS_LOGOUT_PATH+'?return_to='+encodeURIComponent(PUBLIC_URL+'/'); }
@@ -136,6 +138,69 @@ function snap(e) { return JSON.stringify(e); }
 function getSetting(k,d) { const r=db.prepare('SELECT value FROM settings WHERE key=?').get(k); return r?r.value:d; }
 function setSetting(k,v) { db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k,v); }
 function getBotAdmins() { try { const v=JSON.parse(getSetting('bot.adminQqs','[]')); return Array.isArray(v)?v.map(String):[]; } catch { return []; } }
+// AI 查账接口使用的只读 Bearer Token（数据库只保存 SHA-256 摘要）。
+function tokenHash(t) { return crypto.createHash('sha256').update(t).digest('hex'); }
+function apiToken(t) {
+  if(!/^lgr_[A-Za-z0-9_-]{43}$/.test(String(t||'')))return null;
+  const row=db.prepare('SELECT * FROM api_tokens WHERE token_hash=?').get(tokenHash(t));
+  if(!row||row.revoked_at)return null;
+  if(row.expires_at&&Date.parse(row.expires_at)<=Date.now())return null;
+  db.prepare('UPDATE api_tokens SET last_used_at=? WHERE id=?').run(new Date().toISOString(),row.id);
+  return row;
+}
+function aiEntry(e) {
+  return {id:e.id,kind:e.kind,amountCents:e.amountCents,amountYuan:e.amountCents/100,reason:e.reason,date:e.date,note:e.note,operator:e.operator,createdAt:e.createdAt,createdBy:e.createdBy,updatedAt:e.updatedAt,updatedBy:e.updatedBy,version:e.version,attachments:e.attachments.map(a=>({id:a.id,name:a.name,mime:attMime(a)}))};
+}
+function aiHistory(entryId) {
+  return db.prepare('SELECT action,by_user by,at,before_state,after_state FROM audit WHERE entry_id=? ORDER BY id').all(entryId).map(a=>({action:a.action,by:a.by,at:a.at,before:a.before_state?JSON.parse(a.before_state):null,after:a.after_state?JSON.parse(a.after_state):null}));
+}
+function aiAuditRows(entryId,limit) {
+  return db.prepare('SELECT a.id,a.entry_id entryId,a.action,a.by_user by,a.at,a.before_state before_state,a.after_state after_state,e.reason,e.kind,e.amount_cents,e.date FROM audit a LEFT JOIN entries e ON e.id=a.entry_id'+(entryId?' WHERE a.entry_id=?':'')+' ORDER BY a.id DESC LIMIT ?').all(...(entryId?[entryId,limit]:[limit])).map(a=>({id:a.id,entryId:a.entryId,action:a.action,by:a.by,at:a.at,before:a.before_state?JSON.parse(a.before_state):null,after:a.after_state?JSON.parse(a.after_state):null,reason:a.reason,kind:a.kind,amountCents:a.amount_cents,date:a.date}));
+}
+function aiDocs(base) {
+  const notes=[
+    '只读接口，使用请求头 Authorization: Bearer <token> 鉴权；令牌由协会成员登录网页后生成。',
+    '仅返回未标记删除的账单。balanceCents 为全部账单的当前总结余；incomeCents / expenseCents 为筛选期间合计。',
+    '金额同时提供 amountCents（分，整数，100=1 元）与 amountYuan（元，数字）。日期为 YYYY-MM-DD，时间为 ISO 8601（UTC）。',
+    '凭据附件仅返回元数据（id、name、mime），不提供二进制内容。'
+  ];
+  const endpoints=[
+    {method:'GET',path:'/api/ai/help',query:{format:'json（默认）或 markdown'},description:'接口说明（本内容）'},
+    {method:'GET',path:'/api/ai/ledger',query:{from:'可选，开始日期 YYYY-MM-DD',to:'可选，结束日期 YYYY-MM-DD'},description:'按日期筛选的全部账单（按日期升序）及期间收支合计、当前结余'},
+    {method:'GET',path:'/api/ai/entries/{id}',description:'单条账单详情，含凭据元数据与操作历史 history'},
+    {method:'GET',path:'/api/ai/audit',query:{entryId:'可选，只看某条账单',limit:'可选，默认 100，最大 500'},description:'操作记录（新增/修改/删除，含前后快照）'}
+  ];
+  const entryFields={id:'账单编号',kind:'income=收入，expense=支出',amountCents:'金额（分）',amountYuan:'金额（元）',date:'日期 YYYY-MM-DD',reason:'事由',operator:'经办人（支出必填）',note:'备注',createdAt:'创建时间',createdBy:'登记人',updatedAt:'最近修改时间',updatedBy:'最近修改人',version:'版本号',attachments:'凭据列表 [{id,name,mime}]'};
+  const examples={curl:[
+    `curl -H "Authorization: Bearer <token>" "${base}/api/ai/ledger?from=2026-01-01&to=2026-12-31"`,
+    `curl -H "Authorization: Bearer <token>" "${base}/api/ai/entries/<id>"`,
+    `curl -H "Authorization: Bearer <token>" "${base}/api/ai/help?format=markdown"`
+  ]};
+  return {name:'协会会费账务 AI 查账接口',baseUrl:base,auth:'Authorization: Bearer <token>',readOnly:true,currency:'CNY',notes,endpoints,entryFields,examples};
+}
+function aiDocsMarkdown(base) {
+  const d=aiDocs(base);
+  return `# ${d.name}
+
+只读接口，鉴权请求头：\`${d.auth}\`
+
+${d.notes.map(n=>'- '+n).join('\n')}
+
+## 接口
+
+${d.endpoints.map(e=>`- \`${e.method} ${e.path}\`${e.query?' 参数：'+Object.entries(e.query).map(([k,v])=>`${k}（${v}）`).join('；'):''}\n  ${e.description}`).join('\n')}
+
+## 账单字段
+
+${Object.entries(d.entryFields).map(([k,v])=>`- \`${k}\`：${v}`).join('\n')}
+
+## 示例
+
+\`\`\`bash
+${d.examples.curl.join('\n')}
+\`\`\`
+`;
+}
 function parseAttachment(a) { const m=String(a.data||'').match(/^data:(image\/(?:png|jpeg|webp)|application\/pdf);base64,([\s\S]+)$/); if(!m)return null; const buf=Buffer.from(m[2],'base64'); if(buf.length>4e6)throw Error('Attachment exceeds 4MB'); return {name:String(a.name||'').slice(0,120),buf,mime:m[1]}; }
 function storeUploads(uploads) { const files=[]; for(const u of uploads.slice(0,5)){ const ext=u.mime.split('/')[1].replace('jpeg','jpg'),f=crypto.randomUUID()+'.'+ext; fs.writeFileSync(path.join(FILES,f),u.buf); files.push({name:String(u.name||f).slice(0,120),file:f,mime:u.mime}); } return files; }
 function createEntryRecord(d,uploads) { const id=crypto.randomUUID(),at=new Date().toISOString(),files=storeUploads(uploads||[]); transaction(()=>{ db.prepare('INSERT INTO entries(id,kind,amount_cents,reason,date,note,operator,created_at,created_by) VALUES(?,?,?,?,?,?,?,?,?)').run(id,d.kind,d.amountCents,String(d.reason).slice(0,160),d.date,String(d.note||'').slice(0,1000),String(d.operator||'').slice(0,120),at,d.createdBy); for(const f of files)db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(crypto.randomUUID(),id,f.name,f.file,f.mime); db.prepare('INSERT INTO audit(entry_id,action,by_user,at,after_state) VALUES(?,?,?,?,?)').run(id,'create',d.createdBy,at,snap(entry(id))); }); return id; }
@@ -143,6 +208,40 @@ function createEntryRecord(d,uploads) { const id=crypto.randomUUID(),at=new Date
 const server=http.createServer(async(req,res)=>{
  try {
   const url=new URL(req.url,'http://localhost'),sid=cookie(req);
+  // AI 查账接口：只读，使用 Bearer Token 鉴权（不走网页会话），支持跨域调用。
+  if(url.pathname==='/api/ai'||url.pathname.startsWith('/api/ai/')){
+   res.setHeader('access-control-allow-origin','*');
+   res.setHeader('access-control-allow-headers','authorization, content-type');
+   if(req.method==='OPTIONS'){res.writeHead(204);return res.end();}
+   if(req.method!=='GET')return send(res,405,{error:'Method not allowed'});
+   const auth=String(req.headers.authorization||'').match(/^Bearer\s+(\S+)$/i);
+   const tok=auth?apiToken(auth[1]):null;
+   if(!tok){res.setHeader('www-authenticate','Bearer');return send(res,401,{error:'Valid Bearer token required'});}
+   const base=(PUBLIC_URL||((req.headers['x-forwarded-proto']||'http')+'://'+(req.headers.host||'localhost'))).replace(/\/+$/,'');
+   if(url.pathname==='/api/ai/help'){
+    if(url.searchParams.get('format')==='markdown'||/text\/markdown/i.test(req.headers.accept||'')){res.writeHead(200,{'content-type':'text/markdown; charset=utf-8','x-content-type-options':'nosniff'});return res.end(aiDocsMarkdown(base));}
+    return send(res,200,aiDocs(base));
+   }
+   if(url.pathname==='/api/ai/ledger'){
+    const from=url.searchParams.get('from')||'',to=url.searchParams.get('to')||'';
+    for(const v of [from,to])if(v&&!/^\d{4}-\d{2}-\d{2}$/.test(v))throw Error('Dates must use YYYY-MM-DD');
+    const f=from||'0000',t=to||'9999';
+    const entries=db.prepare('SELECT id FROM entries WHERE deleted=0 AND date>=? AND date<=? ORDER BY date ASC,created_at ASC').all(f,t).map(x=>aiEntry(entry(x.id)));
+    const p=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE 0 END),0) income,COALESCE(SUM(CASE WHEN kind='expense' THEN amount_cents ELSE 0 END),0) expense FROM entries WHERE deleted=0 AND date>=? AND date<=?").get(f,t);
+    const balance=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE -amount_cents END),0) n FROM entries WHERE deleted=0").get().n;
+    return send(res,200,{generatedAt:new Date().toISOString(),currency:'CNY',filters:{from:from||null,to:to||null},count:entries.length,balanceCents:balance,incomeCents:p.income,expenseCents:p.expense,entries});
+   }
+   const aiEntryMatch=url.pathname.match(/^\/api\/ai\/entries\/([\w-]+)$/);
+   if(aiEntryMatch){
+    const e=entry(aiEntryMatch[1]);if(!e||e.deleted)return send(res,404,{error:'Entry not found'});
+    return send(res,200,{...aiEntry(e),history:aiHistory(e.id)});
+   }
+   if(url.pathname==='/api/ai/audit'){
+    const limit=Math.min(500,Math.max(1,Number.parseInt(url.searchParams.get('limit'),10)||100));
+    return send(res,200,aiAuditRows(url.searchParams.get('entryId'),limit));
+   }
+   return send(res,404,{error:'Not found'});
+  }
   let user=sessionUser(sessions.get(sid));
   if(!user&&sid)sessions.delete(sid);
   // 已登录 Kratos 的成员访问首页或 /api/me 时自动建立本地会话（其余请求不触发 whoami）。
@@ -190,6 +289,31 @@ const server=http.createServer(async(req,res)=>{
    return send(res,200,kc?{kratosLogoutUrl:kratosLogoutUrl()}:{});
   }
   if(!user)return send(res,401,{error:'Please log in'});
+  // AI 查账 Bearer Token 管理：登录用户（含协会成员/查看账号）只能管理自己的令牌。
+  if(req.method==='GET'&&url.pathname==='/api/tokens'){
+   const rows=db.prepare('SELECT id,label,created_at,expires_at,revoked_at,last_used_at FROM api_tokens WHERE user_key=? ORDER BY created_at DESC').all(user.key);
+   return send(res,200,{tokens:rows.map(t=>({id:t.id,label:t.label,createdAt:t.created_at,expiresAt:t.expires_at,revokedAt:t.revoked_at,lastUsedAt:t.last_used_at}))});
+  }
+  if(req.method==='POST'&&url.pathname==='/api/tokens'){
+   const b=await readBody(req),label=String(b.label||'').trim().slice(0,60);
+   if(db.prepare('SELECT count(*) n FROM api_tokens WHERE user_key=? AND revoked_at IS NULL').get(user.key).n>=10)throw Error('Too many active tokens; revoke unused tokens first');
+   let expiresAt=null;
+   if(!(b.expiresInDays===null||b.expiresInDays===0||b.expiresInDays==='0')){
+    const days=Number(b.expiresInDays??90);
+    if(!Number.isInteger(days)||days<1||days>3650)throw Error('expiresInDays must be 1-3650, or 0 for no expiry');
+    expiresAt=new Date(Date.now()+days*86400000).toISOString();
+   }
+   const token='lgr_'+crypto.randomBytes(32).toString('base64url'),id=crypto.randomUUID(),at=new Date().toISOString();
+   db.prepare('INSERT INTO api_tokens(id,user_key,owner_name,label,token_hash,created_at,expires_at) VALUES(?,?,?,?,?,?,?)').run(id,user.key,user.name,label,tokenHash(token),at,expiresAt);
+   return send(res,200,{id,token,label,createdAt:at,expiresAt});
+  }
+  const tokenMatch=url.pathname.match(/^\/api\/tokens\/([\w-]+)$/);
+  if(tokenMatch&&req.method==='DELETE'){
+   const row=db.prepare('SELECT id FROM api_tokens WHERE id=? AND user_key=?').get(tokenMatch[1],user.key);
+   if(!row)return send(res,404,{error:'Token not found'});
+   db.prepare('UPDATE api_tokens SET revoked_at=? WHERE id=?').run(new Date().toISOString(),row.id);
+   return send(res,200,{});
+  }
   if(req.method==='GET'&&url.pathname==='/api/me'){res.setHeader('cache-control','no-store');return send(res,200,{role:user.role,name:user.name,via:user.via||'local'});}
   if(req.method==='GET'&&url.pathname==='/api/bot/settings'){if(user.role!=='admin')return send(res,403,{error:'Admin required'});return send(res,200,{adminQqs:getBotAdmins(),connected:bot.isConnected()});}
   if(req.method==='PUT'&&url.pathname==='/api/bot/settings'){if(user.role!=='admin')return send(res,403,{error:'Admin required'});const b=await readBody(req);const list=[...new Set((Array.isArray(b.adminQqs)?b.adminQqs:[]).map(x=>String(x).trim()).filter(x=>/^\d{5,12}$/.test(x)))].slice(0,100);setSetting('bot.adminQqs',JSON.stringify(list));return send(res,200,{adminQqs:list});}
@@ -275,7 +399,7 @@ const server=http.createServer(async(req,res)=>{
    transaction(()=>{db.prepare('UPDATE entries SET deleted=1,deleted_at=?,deleted_by=? WHERE id=?').run(at,user.name,old.id);db.prepare('INSERT INTO audit(entry_id,action,by_user,at,before_state,after_state) VALUES(?,?,?,?,?,?)').run(old.id,'delete',user.name,at,snap(old),snap(entry(old.id)));});return send(res,200,{});
   }
   if(req.method==='POST'&&url.pathname==='/api/password'){
-   if(user.role!=='admin')return send(res,403,{error:'Admin required'});const b=await readBody(req),target=db.prepare('SELECT * FROM users WHERE role=?').get(b.role);if(!target||String(b.password||'').length<10)throw Error('Password must be at least 10 characters');db.prepare('UPDATE users SET pass=? WHERE id=?').run(hash(b.password),target.id);for(const [t,s] of sessions)if(s&&s.userId===target.id)sessions.delete(t);return send(res,200,{});
+   if(user.role!=='admin')return send(res,403,{error:'Admin required'});const b=await readBody(req),target=db.prepare('SELECT * FROM users WHERE role=?').get(b.role);if(!target||String(b.password||'').length<10)throw Error('Password must be at least 10 characters');db.prepare('UPDATE users SET pass=? WHERE id=?').run(hash(b.password),target.id);for(const [t,s] of sessions)if(s&&s.userId===target.id)sessions.delete(t);db.prepare('UPDATE api_tokens SET revoked_at=? WHERE user_key=? AND revoked_at IS NULL').run(new Date().toISOString(),'u:'+target.id);return send(res,200,{});
   }
   if(req.method==='GET'&&url.pathname==='/api/audit'){const entryId=url.searchParams.get('entryId');const rows=db.prepare('SELECT a.id,a.entry_id entryId,a.action,a.by_user by,a.at,a.before_state before_state,a.after_state after_state,e.reason,e.kind,e.amount_cents,e.date FROM audit a LEFT JOIN entries e ON e.id=a.entry_id'+(entryId?' WHERE a.entry_id=?':'')+' ORDER BY a.id DESC').all(...(entryId?[entryId]:[]));return send(res,200,rows.map(a=>({id:a.id,entryId:a.entryId,action:a.action,by:a.by,at:a.at,before:a.before_state?JSON.parse(a.before_state):null,after:a.after_state?JSON.parse(a.after_state):null,reason:a.reason,kind:a.kind,amountCents:a.amount_cents,date:a.date})));}
   return send(res,404,{error:'Not found'});
