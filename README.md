@@ -74,8 +74,9 @@ AI 可将原始图片/PDF 下载到本地后自行 OCR 校验。
 ## 登录保护与限速
 
 - 登录接口按客户端 IP 限速（默认 10 分钟内最多 20 次，可通过 `LOGIN_RATE_LIMIT` / `LOGIN_RATE_WINDOW_MS` 调整），超限返回 429。
-- 可接入极验 GeeTest v4 人机验证：设置 `GEETEST_CAPTCHA_ID` 与 `GEETEST_CAPTCHA_KEY` 后，本地账号登录页会出现验证组件，
-  服务端会向极验发起二次校验（HMAC-SHA256 签名）；未配置时保持原有登录方式。验证服务异常时默认拒绝登录。
+- 可接入极验 GeeTest v4 人机验证：设置 `GEETEST_CAPTCHA_ID` 与 `GEETEST_CAPTCHA_KEY` 后，本地账号正常登录不需要验证；
+  同一 IP 输错一次用户名或密码后，登录页才显示并强制完成验证，服务端会向极验发起二次校验（HMAC-SHA256 签名）。
+  触发后验证要求默认保持 30 分钟（`LOGIN_CAPTCHA_TTL_MS`），登录成功即清除；未配置时保持原有登录方式。验证服务异常时默认拒绝登录。
 - AI 接口按令牌限速（默认每分钟 60 次，`AI_RATE_LIMIT`），无效令牌按 IP 限速（默认每分钟 30 次，`AI_AUTH_RATE_LIMIT`），超限返回 429 及 `Retry-After`。
 - 部署在反向代理之后时设置 `TRUST_PROXY=1`，使限速按 `X-Forwarded-For` 识别真实客户端 IP。
 

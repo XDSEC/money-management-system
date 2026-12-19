@@ -35,6 +35,7 @@ const AI_AUTH_RATE_LIMIT = Math.max(1, Number(process.env.AI_AUTH_RATE_LIMIT) ||
 const GEETEST_CAPTCHA_ID = process.env.GEETEST_CAPTCHA_ID || '';
 const GEETEST_CAPTCHA_KEY = process.env.GEETEST_CAPTCHA_KEY || '';
 const GEETEST_ENABLED = !!(GEETEST_CAPTCHA_ID && GEETEST_CAPTCHA_KEY);
+const LOGIN_CAPTCHA_TTL_MS = Math.max(60000, Number(process.env.LOGIN_CAPTCHA_TTL_MS) || 30 * 60 * 1000);
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const startBot = require('./bot');
@@ -224,6 +225,8 @@ function rateLimit(key,limit,windowMs){
  return {ok:b.count<=limit,remaining:Math.max(0,limit-b.count),retryAfter:Math.max(1,Math.ceil((b.reset-now)/1000))};
 }
 function clearRateLimit(key){rateBuckets.delete(key);}
+// 记录需要人机验证的客户端 IP：输错一次用户名或密码后启用，登录成功或过期后清除。
+const loginCaptchaUntil=new Map();
 function clientIp(req){
  if(TRUST_PROXY){const x=String(req.headers['x-forwarded-for']||'').split(',')[0].trim();if(x)return x;}
  return req.socket.remoteAddress||'unknown';
@@ -340,12 +343,20 @@ const server=http.createServer(async(req,res)=>{
   }
   if(req.method==='POST'&&url.pathname==='/api/login'){
    const ip=clientIp(req),rl=rateLimit('login:'+ip,LOGIN_RATE_LIMIT,LOGIN_RATE_WINDOW_MS);
-   if(!rl.ok){res.setHeader('retry-after',String(rl.retryAfter));return send(res,429,{error:`登录尝试过于频繁，请 ${rl.retryAfter} 秒后再试`,retryAfter:rl.retryAfter});}
+   if(!rl.ok){res.setHeader('retry-after',String(rl.retryAfter));return send(res,429,{error:`登录尝试过于频繁，请 ${rl.retryAfter} 秒后再试`,retryAfter:rl.retryAfter,captcha:GEETEST_ENABLED});}
    const b=await readBody(req);
-   if(GEETEST_ENABLED&&!await verifyGeetest(b))return send(res,400,{error:'人机验证失败，请重新验证',captcha:true});
+   const needCaptcha=GEETEST_ENABLED&&(loginCaptchaUntil.get(ip)||0)>Date.now();
+   if(needCaptcha&&!await verifyGeetest(b))return send(res,400,{error:'人机验证失败，请重新验证',captcha:true});
    const u=db.prepare('SELECT * FROM users WHERE name=?').get(b.username);
-   if(!u||!valid(String(b.password||''),u.pass))return send(res,401,{error:'Invalid username or password'});
-   clearRateLimit('login:'+ip);
+   if(!u||!valid(String(b.password||''),u.pass)){
+    if(GEETEST_ENABLED){
+     const now=Date.now();
+     loginCaptchaUntil.set(ip,now+LOGIN_CAPTCHA_TTL_MS);
+     if(loginCaptchaUntil.size>5000)for(const [k,v] of loginCaptchaUntil)if(v<=now)loginCaptchaUntil.delete(k);
+    }
+    return send(res,401,{error:'Invalid username or password',captcha:GEETEST_ENABLED});
+   }
+   clearRateLimit('login:'+ip);loginCaptchaUntil.delete(ip);
    issueSession(res,{userId:u.id});return send(res,200,{});
   }
   if(req.method==='POST'&&url.pathname==='/api/logout'){
