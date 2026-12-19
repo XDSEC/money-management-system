@@ -9,7 +9,7 @@ pipeline {
             steps {
                 sshagent(credentials: ['ledger-deploy']) {
                     sh '''
-                        rsync -az --delete \
+                        rsync -az --delete "ssh -p ${DEPLOY_PORT}" \
                           --exclude='.git' \
                           --exclude='node_modules' \
                           --exclude='.env' \
@@ -24,7 +24,7 @@ pipeline {
             steps {
                 sshagent(credentials: ['ledger-deploy']) {
                     sh '''
-                        ssh ${DEPLOY_HOST} "cd ${DEPLOY_DIR} && pnpm install --frozen-lockfile --prod"
+                        ssh -p ${DEPLOY_PORT} ${DEPLOY_HOST} "cd ${DEPLOY_DIR} && pnpm install --frozen-lockfile --prod"
                     '''
                 }
             }
@@ -34,7 +34,7 @@ pipeline {
             steps {
                 sshagent(credentials: ['ledger-deploy']) {
                     sh '''
-                        ssh ${DEPLOY_HOST} "sudo systemctl restart ${SERVICE} && sleep 3 && sudo systemctl is-active ${SERVICE}"
+                        ssh -p ${DEPLOY_PORT} ${DEPLOY_HOST} "sudo systemctl restart ${SERVICE} && sleep 3 && sudo systemctl is-active ${SERVICE}"
                     '''
                 }
             }
