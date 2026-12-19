@@ -51,6 +51,7 @@ fs.mkdirSync(FILES, { recursive: true });
 const REPLICA_TOKEN = process.env.REPLICA_TOKEN || '';
 const REPLICA_URLS = (process.env.REPLICA_URLS || '').split(',').map(s => s.trim().replace(/\/+$/, '')).filter(Boolean);
 const REPLICA_INTERVAL_MS = Math.max(30000, Number(process.env.REPLICA_INTERVAL_MS) || 10 * 60 * 1000);
+const REPLICA_PUSH_TIMEOUT_MS = Math.max(5000, Number(process.env.REPLICA_PUSH_TIMEOUT_MS) || 300000);
 const AUTO_RESTORE = String(process.env.AUTO_RESTORE ?? '0') !== '0';
 let db = new DatabaseSync(path.join(DATA, 'ledger.sqlite'));
 function ensureColumn(table, col, ddl) {
@@ -488,7 +489,7 @@ async function pushSnapshot() {
       const r = await fetch(url + '/api/replica/snapshots', {
         method: 'POST',
         headers: { authorization: 'Bearer ' + REPLICA_TOKEN, 'content-type': 'application/zip', 'x-ledger-digest': manifest.digest },
-        body: buf, signal: AbortSignal.timeout(60000)
+        body: buf, signal: AbortSignal.timeout(REPLICA_PUSH_TIMEOUT_MS)
       });
       if (!r.ok) { const t = await r.text().catch(() => ''); throw Error('HTTP ' + r.status + (t ? ' ' + t.slice(0, 200) : '')); }
       const data = await r.json().catch(() => ({}));
