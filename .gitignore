@@ -17,6 +17,10 @@ data/
 
 # Bun 单文件构建产物
 dist/
+# Go 副本节点构建产物
+replica/ledger-replica
+replica/ledger-replica-*
+replica/data/
 
 # Logs
 *.log

@@ -39,7 +39,7 @@ const LOGIN_CAPTCHA_TTL_MS = Math.max(60000, Number(process.env.LOGIN_CAPTCHA_TT
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const startBot = require('./bot');
-const { attachmentPath, buildLedgerXlsx, streamZip } = require('./export');
+const { attachmentPath, buildLedgerXlsx, streamZip, zipBuffer, readZip } = require('./export');
 
 // PDF 预览依赖：优先使用二进制旁边的 vendor/，其次 node_modules/pdfjs-dist。
 const VENDOR_ROOTS = [path.join(BASE, 'vendor'), path.join(BASE, 'node_modules', 'pdfjs-dist')];
@@ -47,16 +47,30 @@ function vendorFile(rel) { for (const root of VENDOR_ROOTS) { const f = path.joi
 const DATA = process.env.LEDGER_DATA_DIR ? path.resolve(process.env.LEDGER_DATA_DIR) : path.join(BASE, 'data');
 const FILES = path.join(DATA, 'receipts');
 fs.mkdirSync(FILES, { recursive: true });
-const db = new DatabaseSync(path.join(DATA, 'ledger.sqlite'));
+// 异地副本配置：REPLICA_TOKEN 同时用于本节点接收快照和向副本推送时的鉴权。
+const REPLICA_TOKEN = process.env.REPLICA_TOKEN || '';
+const REPLICA_URLS = (process.env.REPLICA_URLS || '').split(',').map(s => s.trim().replace(/\/+$/, '')).filter(Boolean);
+const REPLICA_INTERVAL_MS = Math.max(30000, Number(process.env.REPLICA_INTERVAL_MS) || 10 * 60 * 1000);
+const AUTO_RESTORE = String(process.env.AUTO_RESTORE ?? '0') !== '0';
+let db = new DatabaseSync(path.join(DATA, 'ledger.sqlite'));
+function ensureColumn(table, col, ddl) {
+  if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+}
 db.exec(`PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT UNIQUE NOT NULL,pass TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('admin','viewer')));
 CREATE TABLE IF NOT EXISTS entries(id TEXT PRIMARY KEY,kind TEXT NOT NULL CHECK(kind IN ('income','expense')),amount_cents INTEGER NOT NULL CHECK(amount_cents>0),reason TEXT NOT NULL,date TEXT NOT NULL,note TEXT NOT NULL DEFAULT '',operator TEXT NOT NULL DEFAULT '',deleted INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,created_by TEXT NOT NULL,updated_at TEXT,updated_by TEXT,deleted_at TEXT,deleted_by TEXT,version INTEGER NOT NULL DEFAULT 1);
-CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY,entry_id TEXT NOT NULL REFERENCES entries(id),name TEXT NOT NULL,file TEXT NOT NULL,mime TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,entry_id TEXT NOT NULL,action TEXT NOT NULL,by_user TEXT NOT NULL,at TEXT NOT NULL,before_state TEXT,after_state TEXT);
+CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY,entry_id TEXT NOT NULL REFERENCES entries(id),name TEXT NOT NULL,file TEXT NOT NULL,mime TEXT NOT NULL,sha256 TEXT NOT NULL DEFAULT '',size INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,entry_id TEXT NOT NULL,action TEXT NOT NULL,by_user TEXT NOT NULL,at TEXT NOT NULL,before_state TEXT,after_state TEXT,prev_hash TEXT,hash TEXT);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS api_tokens(id TEXT PRIMARY KEY,user_key TEXT NOT NULL,owner_name TEXT NOT NULL,label TEXT NOT NULL DEFAULT '',token_hash TEXT NOT NULL UNIQUE,created_at TEXT NOT NULL,expires_at TEXT,revoked_at TEXT,last_used_at TEXT);
+CREATE TABLE IF NOT EXISTS replica_reports(source TEXT PRIMARY KEY,digest TEXT NOT NULL,audit_count INTEGER NOT NULL,audit_head TEXT NOT NULL DEFAULT '',reported_at TEXT NOT NULL,received_at TEXT NOT NULL,remote_addr TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS entries_date_idx ON entries(date);
 CREATE INDEX IF NOT EXISTS api_tokens_user_idx ON api_tokens(user_key);`);
+ensureColumn('attachments', 'sha256', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('attachments', 'size', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('audit', 'prev_hash', 'TEXT');
+ensureColumn('audit', 'hash', 'TEXT');
+db.exec('CREATE INDEX IF NOT EXISTS attachments_sha256_idx ON attachments(sha256);');
 function transaction(fn) { db.exec('BEGIN IMMEDIATE'); try { const v=fn(); db.exec('COMMIT'); return v; } catch(e) { db.exec('ROLLBACK'); throw e; } }
 const jsonPath = path.join(DATA, 'ledger.json');
 if (fs.existsSync(jsonPath) && db.prepare('SELECT count(*) n FROM users').get().n === 0) {
@@ -66,13 +80,15 @@ if (fs.existsSync(jsonPath) && db.prepare('SELECT count(*) n FROM users').get().
       for(const u of old.users||[]) db.prepare('INSERT OR IGNORE INTO users VALUES(?,?,?,?)').run(u.id,u.name,u.pass,u.role);
       for(const e of old.entries||[]) {
         db.prepare('INSERT OR IGNORE INTO entries(id,kind,amount_cents,reason,date,note,deleted,created_at,created_by,updated_at,updated_by,deleted_at,deleted_by,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(e.id,e.kind,e.amountCents,e.reason,e.date,e.note||'',e.deleted?1:0,e.createdAt,e.createdBy,e.updatedAt||null,e.updatedBy||null,e.deletedAt||null,e.deletedBy||null,e.version||1);
-        for(const a of e.attachments||[]) db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(crypto.randomUUID(),e.id,a.name,a.file,'application/octet-stream');
+        for(const a of e.attachments||[]) db.prepare('INSERT INTO attachments(id,entry_id,name,file,mime,sha256,size) VALUES(?,?,?,?,?,?,?)').run(crypto.randomUUID(),e.id,a.name,a.file,'application/octet-stream','',0);
       }
-      for(const a of old.audit||[]) db.prepare('INSERT INTO audit(entry_id,action,by_user,at,before_state,after_state) VALUES(?,?,?,?,?,?)').run(a.entryId,a.action,a.by,a.at,a.before?JSON.stringify(a.before):null,a.after?JSON.stringify(a.after):null);
+      for(const a of old.audit||[]) appendAudit(a.entryId,a.action,a.by,a.at,a.before?JSON.stringify(a.before):null,a.after?JSON.stringify(a.after):null);
     });
     console.log('Imported old ledger data into SQLite.');
   } catch(e) { console.error('Could not import old ledger:',e.message); }
 }
+ensureAuditChain();
+backfillAttachmentHashes();
 function hash(p,s=crypto.randomBytes(16).toString('hex')) { return s+':'+crypto.scryptSync(p,s,64).toString('hex'); }
 function valid(p,h) { const [s,v]=h.split(':'); const a=Buffer.from(v||'','hex'),b=crypto.scryptSync(p,s,64); return a.length===b.length&&crypto.timingSafeEqual(a,b); }
 function readCookie(req,name) { for(const part of (req.headers.cookie||'').split(';')){ const s=part.trim(); if(s.startsWith(name+'=')) return s.slice(name.length+1); } return null; }
@@ -250,8 +266,321 @@ async function verifyGeetest(b){
  }catch(e){console.warn('[geetest] validate error:',e.message);return false;}
 }
 function parseAttachment(a) { const m=String(a.data||'').match(/^data:(image\/(?:png|jpeg|webp)|application\/pdf);base64,([\s\S]+)$/); if(!m)return null; const buf=Buffer.from(m[2],'base64'); if(buf.length>4e6)throw Error('Attachment exceeds 4MB'); return {name:String(a.name||'').slice(0,120),buf,mime:m[1]}; }
-function storeUploads(uploads) { const files=[]; for(const u of uploads.slice(0,5)){ const ext=u.mime.split('/')[1].replace('jpeg','jpg'),f=crypto.randomUUID()+'.'+ext; fs.writeFileSync(path.join(FILES,f),u.buf); files.push({name:String(u.name||f).slice(0,120),file:f,mime:u.mime}); } return files; }
-function createEntryRecord(d,uploads) { const id=crypto.randomUUID(),at=new Date().toISOString(),files=storeUploads(uploads||[]); transaction(()=>{ db.prepare('INSERT INTO entries(id,kind,amount_cents,reason,date,note,operator,created_at,created_by) VALUES(?,?,?,?,?,?,?,?,?)').run(id,d.kind,d.amountCents,String(d.reason).slice(0,160),d.date,String(d.note||'').slice(0,1000),String(d.operator||'').slice(0,120),at,d.createdBy); for(const f of files)db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(crypto.randomUUID(),id,f.name,f.file,f.mime); db.prepare('INSERT INTO audit(entry_id,action,by_user,at,after_state) VALUES(?,?,?,?,?)').run(id,'create',d.createdBy,at,snap(entry(id))); }); return id; }
+function hashBuf(buf) { return crypto.createHash('sha256').update(buf).digest('hex'); }
+// ---- 审计哈希链 ----
+function auditHash(prev, entryId, action, by, at, before, after) {
+  return crypto.createHash('sha256').update(JSON.stringify([prev || '', entryId, action, by, at, before ?? null, after ?? null])).digest('hex');
+}
+function appendAudit(entryId, action, byUser, at, beforeState, afterState) {
+  const last = db.prepare('SELECT hash FROM audit ORDER BY id DESC LIMIT 1').get();
+  const prev = last && last.hash ? last.hash : '';
+  const hash = auditHash(prev, entryId, action, byUser, at, beforeState, afterState);
+  db.prepare('INSERT INTO audit(entry_id,action,by_user,at,before_state,after_state,prev_hash,hash) VALUES(?,?,?,?,?,?,?,?)').run(entryId, action, byUser, at, beforeState, afterState, prev, hash);
+}
+function ensureAuditChain() {
+  const rows = db.prepare('SELECT id,entry_id,action,by_user,at,before_state,after_state,hash FROM audit ORDER BY id').all();
+  if (!rows.some(r => !r.hash)) return;
+  let prev = '';
+  const upd = db.prepare('UPDATE audit SET prev_hash=?,hash=? WHERE id=?');
+  transaction(() => {
+    for (const r of rows) {
+      const h = auditHash(prev, r.entry_id, r.action, r.by_user, r.at, r.before_state, r.after_state);
+      upd.run(prev, h, r.id);
+      prev = h;
+    }
+  });
+}
+function backfillAttachmentHashes() {
+  const rows = db.prepare("SELECT id,file FROM attachments WHERE sha256 IS NULL OR sha256=''").all();
+  for (const r of rows) {
+    const f = path.join(FILES, r.file);
+    if (!fs.existsSync(f)) continue;
+    try {
+      const buf = fs.readFileSync(f);
+      db.prepare('UPDATE attachments SET sha256=?,size=? WHERE id=?').run(hashBuf(buf), buf.length, r.id);
+    } catch (e) { console.warn('[integrity] hash backfill failed:', r.id, e.message); }
+  }
+}
+// ---- 凭据查重 ----
+function prepareUploads(uploads) {
+  return (uploads || []).slice(0, 5).map(u => {
+    const ext = u.mime.split('/')[1].replace('jpeg', 'jpg'), f = crypto.randomUUID() + '.' + ext;
+    return { name: String(u.name || f).slice(0, 120), file: f, mime: u.mime, buf: u.buf, sha256: hashBuf(u.buf), size: u.buf.length };
+  });
+}
+function duplicateConflicts(files) {
+  const conflicts = [], seen = new Map();
+  for (const f of files) {
+    if (seen.has(f.sha256)) conflicts.push({ source: 'batch', name: f.name, duplicateOf: seen.get(f.sha256) });
+    else seen.set(f.sha256, f.name);
+  }
+  const hashes = [...new Set(files.map(f => f.sha256))];
+  if (hashes.length) {
+    const rows = db.prepare(`SELECT a.name attName,a.sha256,e.id entryId,e.reason,e.date,e.kind,e.amount_cents,e.deleted FROM attachments a JOIN entries e ON e.id=a.entry_id WHERE a.sha256 IN (${hashes.map(() => '?').join(',')}) ORDER BY e.date DESC,e.created_at DESC`).all(...hashes);
+    for (const f of files) for (const r of rows) if (r.sha256 === f.sha256) conflicts.push({ source: 'entry', entryId: r.entryId, reason: r.reason, date: r.date, kind: r.kind, amountCents: r.amount_cents, deleted: !!r.deleted, attName: r.attName, uploadName: f.name });
+  }
+  return conflicts;
+}
+function duplicateError(conflicts) {
+  const parts = conflicts.map(c => c.source === 'batch'
+    ? `本次上传的「${c.name}」与「${c.duplicateOf}」内容相同`
+    : `${c.date} ${c.kind === 'income' ? '收入' : '支出'} ¥${(c.amountCents / 100).toFixed(2)} ${c.reason}${c.deleted ? '（已删除记录）' : ''}（凭据：${c.attName || c.uploadName}）`);
+  const e = Error('检测到重复凭据：' + [...new Set(parts)].join('；'));
+  e.code = 'DUPLICATE_RECEIPT'; e.status = 409; e.conflicts = conflicts;
+  return e;
+}
+function createEntryRecord(d, uploads, opts = {}) {
+  const files = prepareUploads(uploads);
+  if (!opts.allowDuplicate) {
+    const conflicts = duplicateConflicts(files);
+    if (conflicts.length) throw duplicateError(conflicts);
+  }
+  const id = crypto.randomUUID(), at = new Date().toISOString();
+  for (const f of files) fs.writeFileSync(path.join(FILES, f.file), f.buf);
+  transaction(() => {
+    db.prepare('INSERT INTO entries(id,kind,amount_cents,reason,date,note,operator,created_at,created_by) VALUES(?,?,?,?,?,?,?,?,?)').run(id, d.kind, d.amountCents, String(d.reason).slice(0, 160), d.date, String(d.note || '').slice(0, 1000), String(d.operator || '').slice(0, 120), at, d.createdBy);
+    for (const f of files) db.prepare('INSERT INTO attachments(id,entry_id,name,file,mime,sha256,size) VALUES(?,?,?,?,?,?,?)').run(crypto.randomUUID(), id, f.name, f.file, f.mime, f.sha256, f.size);
+    appendAudit(id, 'create', d.createdBy, at, null, snap(entry(id)));
+  });
+  scheduleSnapshotPush();
+  return id;
+}
+// ---- 完整性与异地副本 ----
+function verifyAuditChain(conn = db) {
+  let prev = '', count = 0;
+  const issues = [];
+  for (const r of conn.prepare('SELECT * FROM audit ORDER BY id').all()) {
+    const expect = auditHash(prev, r.entry_id, r.action, r.by_user, r.at, r.before_state, r.after_state);
+    if ((r.prev_hash || '') !== prev) issues.push(`审计记录 #${r.id} 哈希链断裂`);
+    else if (r.hash !== expect) issues.push(`审计记录 #${r.id} 内容被修改`);
+    prev = r.hash || expect;
+    count++;
+  }
+  return { ok: issues.length === 0, count, head: prev, issues };
+}
+function verifyAttachmentRows(conn, getBuf) {
+  const issues = [];
+  let checked = 0;
+  for (const r of conn.prepare('SELECT name,file,sha256 FROM attachments').all()) {
+    const buf = getBuf(r.file);
+    if (!buf) { issues.push(`凭据文件缺失：${r.name || r.file}`); continue; }
+    checked++;
+    if (!r.sha256) issues.push(`凭据缺少内容哈希：${r.name || r.file}`);
+    else if (hashBuf(buf) !== r.sha256) issues.push(`凭据文件内容被修改：${r.name || r.file}`);
+  }
+  return { ok: issues.length === 0, checked, issues };
+}
+function verifyAttachments(conn = db, dir = FILES) {
+  return verifyAttachmentRows(conn, f => { const fp = path.join(dir, f); try { return fs.existsSync(fp) ? fs.readFileSync(fp) : null; } catch { return null; } });
+}
+function computeDigest(conn = db) {
+  const entries = conn.prepare('SELECT id,kind,amount_cents,reason,date,note,operator,deleted,created_at,created_by,updated_at,updated_by,deleted_at,deleted_by,version FROM entries ORDER BY id').all();
+  const attachments = conn.prepare('SELECT id,entry_id,name,file,mime,sha256,size FROM attachments ORDER BY id').all();
+  const audit = conn.prepare('SELECT id,entry_id,action,by_user,at,before_state,after_state,prev_hash,hash FROM audit ORDER BY id').all();
+  return crypto.createHash('sha256').update(JSON.stringify({ entries, attachments, audit })).digest('hex');
+}
+function localManifest(conn = db) {
+  const chain = verifyAuditChain(conn);
+  return {
+    version: 1, generatedAt: new Date().toISOString(),
+    entries: conn.prepare('SELECT count(*) n FROM entries').get().n,
+    attachments: conn.prepare('SELECT count(*) n FROM attachments').get().n,
+    auditCount: chain.count, auditHead: chain.head,
+    auditHashes: conn.prepare('SELECT hash FROM audit ORDER BY id').all().map(r => r.hash || ''),
+    digest: computeDigest(conn)
+  };
+}
+async function buildSnapshot(manifest = localManifest()) {
+  const tmp = path.join(DATA, '.backup-' + crypto.randomUUID() + '.sqlite');
+  try {
+    db.exec(`VACUUM INTO '${tmp.replace(/'/g, "''")}'`);
+    const dbBuf = fs.readFileSync(tmp);
+    const receiptFiles = [];
+    const receipts = [];
+    for (const n of fs.readdirSync(FILES)) {
+      const fp = path.join(FILES, n);
+      let st; try { st = fs.statSync(fp); } catch { continue; }
+      if (!st.isFile()) continue;
+      const data = fs.readFileSync(fp);
+      receiptFiles.push({ name: 'receipts/' + n, data });
+      receipts.push({ file: n, sha256: hashBuf(data), size: data.length });
+    }
+    const fullManifest = { ...manifest, receipts };
+    return await zipBuffer([{ name: 'manifest.json', data: Buffer.from(JSON.stringify(fullManifest)) }, { name: 'ledger.sqlite', data: dbBuf }, ...receiptFiles]);
+  } finally { try { fs.unlinkSync(tmp); } catch {} }
+}
+function replicaReports() {
+  return db.prepare('SELECT source,digest,audit_count,audit_head,reported_at,received_at,remote_addr FROM replica_reports ORDER BY source').all().map(r => ({
+    source: r.source, digest: r.digest, auditCount: r.audit_count, auditHead: r.audit_head,
+    reportedAt: r.reported_at, receivedAt: r.received_at, remoteAddr: r.remote_addr
+  }));
+}
+// 主动拉取型副本上报的最新快照摘要与本地对比：match / behind（副本落后）/ mismatch（同链或更前的数据不一致，疑似篡改）。
+function reportStatus(report, local) {
+  if (report.digest === local.digest) return 'match';
+  if (report.auditCount < local.auditCount) return 'behind';
+  return 'mismatch';
+}
+function logIntegrityIssues() {
+  const chain = verifyAuditChain(), att = verifyAttachments();
+  if (!chain.ok || !att.ok) console.warn('[integrity] 定时校验发现异常：' + [...chain.issues, ...att.issues].slice(0, 5).join('；'));
+  const local = { digest: computeDigest(), auditCount: chain.count, auditHead: chain.head };
+  for (const r of replicaReports()) {
+    if (reportStatus(r, local) === 'mismatch') console.warn(`[integrity] 副本 ${r.source} 上报的摘要与本地不一致（可能本地数据被篡改）`);
+  }
+}
+function replicaAuthOk(req) {
+  if (!REPLICA_TOKEN) return false;
+  const m = String(req.headers.authorization || '').match(/^Bearer\s+(\S+)$/i);
+  if (!m) return false;
+  const a = Buffer.from(m[1]), b = Buffer.from(REPLICA_TOKEN);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+function inspectSnapshot(buf) {
+  const files = readZip(buf);
+  if (!files['ledger.sqlite'] || !files['manifest.json']) throw Error('快照缺少必要文件');
+  let manifest;
+  try { manifest = JSON.parse(files['manifest.json'].toString('utf8')); } catch { throw Error('快照 manifest 格式错误'); }
+  const tmp = path.join(DATA, '.verify-' + crypto.randomUUID() + '.sqlite');
+  fs.writeFileSync(tmp, files['ledger.sqlite']);
+  let conn = null;
+  try {
+    conn = new DatabaseSync(tmp);
+    const chain = verifyAuditChain(conn);
+    if (!chain.ok) throw Error('快照审计链校验失败：' + chain.issues[0]);
+    const att = verifyAttachmentRows(conn, f => files['receipts/' + f]);
+    if (!att.ok) throw Error('快照凭据校验失败：' + att.issues[0]);
+    const digest = computeDigest(conn);
+    if (digest !== manifest.digest) throw Error('快照摘要不匹配');
+    if (chain.count !== manifest.auditCount || chain.head !== manifest.auditHead) throw Error('快照审计信息不匹配');
+    if (Array.isArray(manifest.auditHashes)) {
+      const dbHashes = conn.prepare('SELECT hash FROM audit ORDER BY id').all().map(r => r.hash || '');
+      if (JSON.stringify(manifest.auditHashes) !== JSON.stringify(dbHashes)) throw Error('快照审计哈希列表不匹配');
+    }
+    if (Array.isArray(manifest.receipts)) {
+      for (const r of manifest.receipts) {
+        const f = files['receipts/' + r.file];
+        if (!f) throw Error('快照凭据清单与文件不一致');
+        if (hashBuf(f) !== r.sha256 || (r.size != null && f.length !== r.size)) throw Error('快照凭据哈希不匹配：' + r.file);
+      }
+    }
+    return { manifest, files, chain };
+  } finally {
+    try { conn && conn.close(); } catch {}
+    try { fs.unlinkSync(tmp); } catch {}
+  }
+}
+const replicaStatus = new Map();
+let snapshotPushTimer = null;
+function scheduleSnapshotPush() {
+  if (!REPLICA_URLS.length || !REPLICA_TOKEN) return;
+  if (snapshotPushTimer) clearTimeout(snapshotPushTimer);
+  snapshotPushTimer = setTimeout(() => { snapshotPushTimer = null; pushSnapshot().catch(e => console.warn('[replica] push failed:', e.message)); }, 2000);
+  if (snapshotPushTimer.unref) snapshotPushTimer.unref();
+}
+async function pushSnapshot() {
+  if (!REPLICA_URLS.length || !REPLICA_TOKEN) return [];
+  const manifest = localManifest(), buf = await buildSnapshot(manifest);
+  const results = [];
+  for (const url of REPLICA_URLS) {
+    const at = new Date().toISOString();
+    try {
+      const r = await fetch(url + '/api/replica/snapshots', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + REPLICA_TOKEN, 'content-type': 'application/zip', 'x-ledger-digest': manifest.digest },
+        body: buf, signal: AbortSignal.timeout(60000)
+      });
+      if (!r.ok) { const t = await r.text().catch(() => ''); throw Error('HTTP ' + r.status + (t ? ' ' + t.slice(0, 200) : '')); }
+      const data = await r.json().catch(() => ({}));
+      replicaStatus.set(url, { ok: true, at, digest: manifest.digest });
+      results.push({ url, ok: true, at, digest: manifest.digest, unchanged: !!data.unchanged });
+    } catch (e) {
+      replicaStatus.set(url, { ok: false, at, digest: manifest.digest, error: e.message });
+      console.warn('[replica] push failed:', url, e.message);
+      results.push({ url, ok: false, at, error: e.message });
+    }
+  }
+  return results;
+}
+async function fetchReplicaLatest(url) {
+  const lr = await fetch(url + '/api/replica/snapshots', { headers: { authorization: 'Bearer ' + REPLICA_TOKEN }, signal: AbortSignal.timeout(10000) });
+  if (!lr.ok) throw Error('HTTP ' + lr.status);
+  const d = await lr.json().catch(() => ({}));
+  const items = Array.isArray(d) ? d : (d.snapshots || []);
+  const latest = items[items.length - 1];
+  if (!latest) throw Error('副本暂无快照');
+  return {
+    latest,
+    download: async () => {
+      const r = await fetch(url + '/api/replica/snapshots/' + encodeURIComponent(latest.id), { headers: { authorization: 'Bearer ' + REPLICA_TOKEN }, signal: AbortSignal.timeout(60000) });
+      if (!r.ok) throw Error('HTTP ' + r.status);
+      return Buffer.from(await r.arrayBuffer());
+    }
+  };
+}
+function restoreFromBuffer(buf) {
+  const info = inspectSnapshot(buf);
+  const dbFile = path.join(DATA, 'ledger.sqlite');
+  const tmpDb = path.join(DATA, '.restore-' + crypto.randomUUID() + '.sqlite');
+  const tmpFiles = path.join(DATA, '.receipts-restore-' + crypto.randomUUID());
+  fs.writeFileSync(tmpDb, info.files['ledger.sqlite']);
+  fs.mkdirSync(tmpFiles, { recursive: true });
+  for (const [name, data] of Object.entries(info.files)) {
+    if (!name.startsWith('receipts/')) continue;
+    const base = name.slice('receipts/'.length);
+    if (!base || path.basename(base) !== base || !/^[\w.-]+$/.test(base)) continue;
+    fs.writeFileSync(path.join(tmpFiles, base), data);
+  }
+  db.close();
+  try {
+    for (const suffix of ['-wal', '-shm', '-journal']) { try { fs.unlinkSync(dbFile + suffix); } catch {} }
+    fs.renameSync(tmpDb, dbFile);
+    const oldFiles = path.join(DATA, '.receipts-old-' + crypto.randomUUID());
+    if (fs.existsSync(FILES)) fs.renameSync(FILES, oldFiles);
+    fs.renameSync(tmpFiles, FILES);
+    try { fs.rmSync(oldFiles, { recursive: true, force: true }); } catch {}
+  } catch (e) {
+    try { fs.unlinkSync(tmpDb); } catch {}
+    throw e;
+  } finally {
+    db = new DatabaseSync(dbFile);
+    db.exec('PRAGMA foreign_keys=ON');
+  }
+  return info.manifest;
+}
+async function restoreLatestFromReplica() {
+  const errors = [];
+  for (const url of REPLICA_URLS) {
+    try {
+      const { download } = await fetchReplicaLatest(url);
+      const buf = await download();
+      const manifest = restoreFromBuffer(buf);
+      return { from: url, manifest };
+    } catch (e) { errors.push(url + '：' + e.message); console.warn('[replica] restore attempt failed:', url, e.message); }
+  }
+  throw Error('所有副本恢复失败：' + errors.join('；'));
+}
+function startReplicaBackground() {
+  if (REPLICA_URLS.length && REPLICA_TOKEN) {
+    const t = setInterval(() => { pushSnapshot().catch(e => console.warn('[replica] periodic push failed:', e.message)); }, REPLICA_INTERVAL_MS);
+    if (t.unref) t.unref();
+  }
+  // 定时本地校验 + 比对副本上报摘要，发现异常写入日志（默认每 5 分钟）。
+  const checkIntervalMs = Math.max(30000, Number(process.env.INTEGRITY_CHECK_INTERVAL_MS) || 5 * 60 * 1000);
+  const ci = setInterval(logIntegrityIssues, checkIntervalMs);
+  if (ci.unref) ci.unref();
+  const chain = verifyAuditChain(), att = verifyAttachments();
+  if (!chain.ok || !att.ok) {
+    const issues = [...chain.issues, ...att.issues];
+    console.warn('[integrity] 启动校验异常：' + issues.slice(0, 5).join('；'));
+    if (AUTO_RESTORE && REPLICA_URLS.length && REPLICA_TOKEN) {
+      restoreLatestFromReplica().then(r => console.log('[replica] 已从副本自动恢复：', r.from, r.manifest.digest.slice(0, 16))).catch(e => console.error('[replica] 自动恢复失败：', e.message));
+    }
+  } else if (REPLICA_URLS.length && REPLICA_TOKEN) {
+    const t = setTimeout(() => { pushSnapshot().catch(e => console.warn('[replica] initial push failed：', e.message)); }, 1000);
+    if (t.unref) t.unref();
+  }
+}
 
 const server=http.createServer(async(req,res)=>{
  try {
@@ -299,6 +628,35 @@ const server=http.createServer(async(req,res)=>{
     const limit=Math.min(500,Math.max(1,Number.parseInt(url.searchParams.get('limit'),10)||100));
     const offset=Math.max(0,Number.parseInt(url.searchParams.get('offset'),10)||0);
     return send(res,200,aiAuditRows(url.searchParams.get('entryId'),limit,offset));
+   }
+   return send(res,404,{error:'Not found'});
+  }
+  // 主节点提供给 Go 副本的接口（使用共享 REPLICA_TOKEN 鉴权）：
+  // 拉取源（manifest/latest）与主动拉取副本的反向摘要上报（checkin）。副本本身只由 Go 实现。
+  if(url.pathname==='/api/replica/manifest'||url.pathname==='/api/replica/latest'||url.pathname==='/api/replica/checkin'){
+   if(!REPLICA_TOKEN)return send(res,404,{error:'Not found'});
+   if(!replicaAuthOk(req)){res.setHeader('www-authenticate','Bearer');return send(res,401,{error:'Valid replica token required'});}
+   if(req.method==='POST'&&url.pathname==='/api/replica/checkin'){
+    const b=await readBody(req);
+    const source=String(b.source||req.headers['x-replica-name']||'replica').trim().slice(0,120)||'replica';
+    const digest=String(b.digest||'');
+    if(!/^[0-9a-f]{64}$/.test(digest))throw Error('Invalid digest');
+    const auditCount=Number(b.auditCount);
+    if(!Number.isInteger(auditCount)||auditCount<0)throw Error('Invalid auditCount');
+    const auditHead=String(b.auditHead||'');
+    if(auditHead&&!/^[0-9a-f]{64}$/.test(auditHead))throw Error('Invalid auditHead');
+    const now=new Date().toISOString(),at=String(b.at||now).slice(0,64);
+    db.prepare('INSERT INTO replica_reports(source,digest,audit_count,audit_head,reported_at,received_at,remote_addr) VALUES(?,?,?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET digest=excluded.digest,audit_count=excluded.audit_count,audit_head=excluded.audit_head,reported_at=excluded.reported_at,received_at=excluded.received_at,remote_addr=excluded.remote_addr').run(source,digest,auditCount,auditHead,at,now,clientIp(req));
+    const local=localManifest();
+    const status=reportStatus({digest,auditCount,auditHead},local);
+    if(status==='mismatch')console.warn(`[integrity] 副本 ${source} 上报的摘要与本地不一致（可能本地数据被篡改）`);
+    return send(res,200,{ok:true,status,match:status==='match',local:{digest:local.digest,auditCount:local.auditCount,auditHead:local.auditHead}});
+   }
+   if(req.method==='GET'&&url.pathname==='/api/replica/manifest')return send(res,200,localManifest());
+   if(req.method==='GET'&&url.pathname==='/api/replica/latest'){
+    const manifest=localManifest(),buf=await buildSnapshot(manifest);
+    res.writeHead(200,{'content-type':'application/zip','content-length':buf.length,'cache-control':'no-store','x-content-type-options':'nosniff','x-ledger-digest':manifest.digest});
+    return res.end(buf);
    }
    return send(res,404,{error:'Not found'});
   }
@@ -366,6 +724,31 @@ const server=http.createServer(async(req,res)=>{
    return send(res,200,kc?{kratosLogoutUrl:kratosLogoutUrl()}:{});
   }
   if(!user)return send(res,401,{error:'Please log in'});
+  // 管理员：本地完整性校验、副本状态、手动备份与从副本恢复。
+  if(req.method==='GET'&&url.pathname==='/api/integrity'){
+   if(user.role!=='admin')return send(res,403,{error:'Admin required'});
+   const chain=verifyAuditChain(),att=verifyAttachments(),digest=computeDigest();
+   const local={digest,auditCount:chain.count,auditHead:chain.head};
+   const replicas=[];
+   for(const rurl of REPLICA_URLS){
+    const item={url:rurl,last:replicaStatus.get(rurl)||null};
+    try{const {latest}=await fetchReplicaLatest(rurl);item.remote=latest;item.match=latest.digest===digest;}catch(e){item.error=e.message;}
+    replicas.push(item);
+   }
+   const reports=replicaReports().map(r=>{const status=reportStatus(r,local);return {...r,status,match:status==='match'};});
+   return send(res,200,{ok:chain.ok&&att.ok,digest,audit:{ok:chain.ok,count:chain.count,head:chain.head,issues:chain.issues},attachments:{ok:att.ok,checked:att.checked,issues:att.issues},replicaConfigured:!!(REPLICA_URLS.length&&REPLICA_TOKEN),replicaTokenEnabled:!!REPLICA_TOKEN,autoRestore:AUTO_RESTORE,replicas,reports,reportMismatch:reports.some(r=>r.status==='mismatch')});
+  }
+  if(req.method==='POST'&&url.pathname==='/api/replicas/push'){
+   if(user.role!=='admin')return send(res,403,{error:'Admin required'});
+   if(!REPLICA_URLS.length||!REPLICA_TOKEN)throw Error('未配置副本（需要 REPLICA_URLS 与 REPLICA_TOKEN）');
+   return send(res,200,{results:await pushSnapshot()});
+  }
+  if(req.method==='POST'&&url.pathname==='/api/replicas/restore'){
+   if(user.role!=='admin')return send(res,403,{error:'Admin required'});
+   if(!REPLICA_URLS.length||!REPLICA_TOKEN)throw Error('未配置副本（需要 REPLICA_URLS 与 REPLICA_TOKEN）');
+   const r=await restoreLatestFromReplica();
+   return send(res,200,{restored:true,...r});
+  }
   // AI 查账 Bearer Token 管理：登录用户（含协会成员/查看账号）只能管理自己的令牌。
   if(req.method==='GET'&&url.pathname==='/api/tokens'){
    const rows=db.prepare('SELECT id,label,created_at,expires_at,revoked_at,last_used_at FROM api_tokens WHERE user_key=? ORDER BY created_at DESC').all(user.key);
@@ -436,7 +819,7 @@ const server=http.createServer(async(req,res)=>{
    if(user.role!=='admin')return send(res,403,{error:'Admin required'});const b=await readBody(req);
    if(!['income','expense'].includes(b.kind)||!b.reason||!/^\d{4}-\d{2}-\d{2}$/.test(b.date))throw Error('Complete entry fields');if(b.kind==='expense'&&!String(b.operator||'').trim())throw Error('Expense operator required');
    const uploads=(b.attachments||[]).slice(0,5).map(parseAttachment).filter(Boolean);
-   const id=createEntryRecord({kind:b.kind,amountCents:cents(b.amount),reason:b.reason,date:b.date,note:b.note,operator:b.operator,createdBy:user.name},uploads);
+   const id=createEntryRecord({kind:b.kind,amountCents:cents(b.amount),reason:b.reason,date:b.date,note:b.note,operator:b.operator,createdBy:user.name},uploads,{allowDuplicate:b.allowDuplicate===true});
    return send(res,200,entry(id));
   }
   const m=url.pathname.match(/^\/api\/entries\/([\w-]+)(?:\/receipt\/([\w-]+))?$/);
@@ -463,17 +846,18 @@ const server=http.createServer(async(req,res)=>{
     transaction(()=>{
      db.prepare('UPDATE attachments SET name=? WHERE id=? AND entry_id=?').run(newName,att.id,oldEntry.id);
      db.prepare('UPDATE entries SET updated_at=?,updated_by=?,version=version+1 WHERE id=?').run(at,user.name,oldEntry.id);
-     db.prepare('INSERT INTO audit(entry_id,action,by_user,at,before_state,after_state) VALUES(?,?,?,?,?,?)').run(oldEntry.id,'update',user.name,at,snap(oldEntry),snap(entry(oldEntry.id)));
+     appendAudit(oldEntry.id,'update',user.name,at,snap(oldEntry),snap(entry(oldEntry.id)));
     });
+    scheduleSnapshotPush();
     return send(res,200,{id:att.id,name:newName});
    }
    const old=entry(m[1]);if(!old)return send(res,404,{error:'Entry not found'});const b=await readBody(req),n={...old,...b};
    if(!['income','expense'].includes(n.kind)||!n.reason||!/^\d{4}-\d{2}-\d{2}$/.test(n.date)||n.kind==='expense'&&!String(n.operator||'').trim())throw Error('Check type, date, reason and operator');const at=new Date().toISOString();
-   transaction(()=>{db.prepare('UPDATE entries SET kind=?,amount_cents=?,reason=?,date=?,note=?,operator=?,updated_at=?,updated_by=?,version=version+1 WHERE id=?').run(n.kind,b.amount===undefined?old.amountCents:cents(b.amount),String(n.reason).slice(0,160),n.date,String(n.note||'').slice(0,1000),String(n.operator||'').slice(0,120),at,user.name,old.id);db.prepare('INSERT INTO audit(entry_id,action,by_user,at,before_state,after_state) VALUES(?,?,?,?,?,?)').run(old.id,'update',user.name,at,snap(old),snap(entry(old.id)));});return send(res,200,entry(old.id));
+   transaction(()=>{db.prepare('UPDATE entries SET kind=?,amount_cents=?,reason=?,date=?,note=?,operator=?,updated_at=?,updated_by=?,version=version+1 WHERE id=?').run(n.kind,b.amount===undefined?old.amountCents:cents(b.amount),String(n.reason).slice(0,160),n.date,String(n.note||'').slice(0,1000),String(n.operator||'').slice(0,120),at,user.name,old.id);appendAudit(old.id,'update',user.name,at,snap(old),snap(entry(old.id)));});scheduleSnapshotPush();return send(res,200,entry(old.id));
   }
   if(m&&req.method==='DELETE'){
    if(user.role!=='admin')return send(res,403,{error:'Admin required'});const old=entry(m[1]);if(!old)return send(res,404,{error:'Entry not found'});const at=new Date().toISOString();
-   transaction(()=>{db.prepare('UPDATE entries SET deleted=1,deleted_at=?,deleted_by=? WHERE id=?').run(at,user.name,old.id);db.prepare('INSERT INTO audit(entry_id,action,by_user,at,before_state,after_state) VALUES(?,?,?,?,?,?)').run(old.id,'delete',user.name,at,snap(old),snap(entry(old.id)));});return send(res,200,{});
+   transaction(()=>{db.prepare('UPDATE entries SET deleted=1,deleted_at=?,deleted_by=? WHERE id=?').run(at,user.name,old.id);appendAudit(old.id,'delete',user.name,at,snap(old),snap(entry(old.id)));});scheduleSnapshotPush();return send(res,200,{});
   }
   if(req.method==='POST'&&url.pathname==='/api/password'){
    if(user.role!=='admin')return send(res,403,{error:'Admin required'});const b=await readBody(req),target=db.prepare('SELECT * FROM users WHERE role=?').get(b.role);if(!target||String(b.password||'').length<10)throw Error('Password must be at least 10 characters');db.prepare('UPDATE users SET pass=? WHERE id=?').run(hash(b.password),target.id);for(const [t,s] of sessions)if(s&&s.userId===target.id)sessions.delete(t);db.prepare('UPDATE api_tokens SET revoked_at=? WHERE user_key=? AND revoked_at IS NULL').run(new Date().toISOString(),'u:'+target.id);return send(res,200,{});
@@ -488,11 +872,11 @@ const server=http.createServer(async(req,res)=>{
    return send(res,200,{rows,total,page,pageSize,pages});
   }
   return send(res,404,{error:'Not found'});
- }catch(e){if(!res.headersSent)send(res,400,{error:e.message||'Request failed'});else try{res.destroy()}catch{}}
+ }catch(e){if(!res.headersSent){const body={error:e.message||'Request failed'};if(e.code)body.code=e.code;if(e.conflicts)body.conflicts=e.conflicts;send(res,e.status||400,body);}else try{res.destroy()}catch{}}
 });
 const bot=startBot({getAdmins:getBotAdmins,createEntryRecord,cents});
 const PORT=Number(process.env.PORT||3000);
 // 可选：HOST=127.0.0.1（只监听本机，配合反向代理）或 HOST=0.0.0.0（仅 IPv4）等。
 const HOST=process.env.HOST;
-const onListen=()=>console.log(`Ledger running at http://${HOST||'localhost'}:${PORT}`);
+const onListen=()=>{console.log(`Ledger running at http://${HOST||'localhost'}:${PORT}`);startReplicaBackground();};
 if(HOST)server.listen(PORT,HOST,onListen);else server.listen(PORT,onListen);

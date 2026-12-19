@@ -14,6 +14,7 @@ pipeline {
                           --exclude='node_modules' \
                           --exclude='.env' \
                           --exclude='data' \
+                          --exclude='replica' \
                           ./ ${DEPLOY_HOST}:${DEPLOY_DIR}/
                     '''
                 }
