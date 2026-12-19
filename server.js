@@ -26,6 +26,15 @@ const KRATOS_NEGATIVE_TTL_MS = 60 * 1000;
 const KRATOS_DEFAULT_TTL_MS = 12 * 60 * 60 * 1000;
 const KRATOS_MAX_INFLIGHT = 32;
 if (KRATOS_ENABLE && !KRATOS_ENABLED) console.warn('[kratos] 缺少 KRATOS_PUBLIC_URL 或 PUBLIC_URL，统一账号登录已禁用');
+// 限速与极验人机验证（GeeTest v4）配置。
+const TRUST_PROXY = String(process.env.TRUST_PROXY ?? '0') !== '0';
+const LOGIN_RATE_LIMIT = Math.max(1, Number(process.env.LOGIN_RATE_LIMIT) || 20);
+const LOGIN_RATE_WINDOW_MS = Math.max(60000, Number(process.env.LOGIN_RATE_WINDOW_MS) || 10 * 60 * 1000);
+const AI_RATE_LIMIT = Math.max(1, Number(process.env.AI_RATE_LIMIT) || 60);
+const AI_AUTH_RATE_LIMIT = Math.max(1, Number(process.env.AI_AUTH_RATE_LIMIT) || 30);
+const GEETEST_CAPTCHA_ID = process.env.GEETEST_CAPTCHA_ID || '';
+const GEETEST_CAPTCHA_KEY = process.env.GEETEST_CAPTCHA_KEY || '';
+const GEETEST_ENABLED = !!(GEETEST_CAPTCHA_ID && GEETEST_CAPTCHA_KEY);
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const startBot = require('./bot');
@@ -154,22 +163,23 @@ function aiEntry(e) {
 function aiHistory(entryId) {
   return db.prepare('SELECT action,by_user by,at,before_state,after_state FROM audit WHERE entry_id=? ORDER BY id').all(entryId).map(a=>({action:a.action,by:a.by,at:a.at,before:a.before_state?JSON.parse(a.before_state):null,after:a.after_state?JSON.parse(a.after_state):null}));
 }
-function aiAuditRows(entryId,limit) {
-  return db.prepare('SELECT a.id,a.entry_id entryId,a.action,a.by_user by,a.at,a.before_state before_state,a.after_state after_state,e.reason,e.kind,e.amount_cents,e.date FROM audit a LEFT JOIN entries e ON e.id=a.entry_id'+(entryId?' WHERE a.entry_id=?':'')+' ORDER BY a.id DESC LIMIT ?').all(...(entryId?[entryId,limit]:[limit])).map(a=>({id:a.id,entryId:a.entryId,action:a.action,by:a.by,at:a.at,before:a.before_state?JSON.parse(a.before_state):null,after:a.after_state?JSON.parse(a.after_state):null,reason:a.reason,kind:a.kind,amountCents:a.amount_cents,date:a.date}));
+function aiAuditRows(entryId,limit,offset=0) {
+  return db.prepare('SELECT a.id,a.entry_id entryId,a.action,a.by_user by,a.at,a.before_state before_state,a.after_state after_state,e.reason,e.kind,e.amount_cents,e.date FROM audit a LEFT JOIN entries e ON e.id=a.entry_id'+(entryId?' WHERE a.entry_id=?':'')+' ORDER BY a.id DESC LIMIT ? OFFSET ?').all(...(entryId?[entryId,limit,offset]:[limit,offset])).map(a=>({id:a.id,entryId:a.entryId,action:a.action,by:a.by,at:a.at,before:a.before_state?JSON.parse(a.before_state):null,after:a.after_state?JSON.parse(a.after_state):null,reason:a.reason,kind:a.kind,amountCents:a.amount_cents,date:a.date}));
 }
 function aiDocs(base) {
   const notes=[
     '只读接口，使用请求头 Authorization: Bearer <token> 鉴权；令牌由协会成员登录网页后生成。',
     '仅返回未标记删除的账单。balanceCents 为全部账单的当前总结余；incomeCents / expenseCents 为筛选期间合计。',
     '金额同时提供 amountCents（分，整数，100=1 元）与 amountYuan（元，数字）。日期为 YYYY-MM-DD，时间为 ISO 8601（UTC）。',
-    'attachments 中每项包含凭据元数据（id、name、mime）及 downloadPath；通过下载接口可获取原始文件（图片/PDF），便于 AI 下载到本地做 OCR 校验。'
+    'attachments 中每项包含凭据元数据（id、name、mime）及 downloadPath；通过下载接口可获取原始文件（图片/PDF），便于 AI 下载到本地做 OCR 校验。',
+    `接口限速：每个令牌每分钟最多 ${AI_RATE_LIMIT} 次请求，超限返回 HTTP 429 及 Retry-After 响应头。`
   ];
   const endpoints=[
     {method:'GET',path:'/api/ai/help',query:{format:'json（默认）或 markdown'},description:'接口说明（本内容）'},
     {method:'GET',path:'/api/ai/ledger',query:{from:'可选，开始日期 YYYY-MM-DD',to:'可选，结束日期 YYYY-MM-DD'},description:'按日期筛选的全部账单（按日期升序）及期间收支合计、当前结余'},
     {method:'GET',path:'/api/ai/entries/{id}',description:'单条账单详情，含凭据元数据与操作历史 history'},
     {method:'GET',path:'/api/ai/entries/{entryId}/receipt/{attachmentId}',description:'下载凭据原始文件（按原 MIME 返回图片或 PDF 二进制，响应头 Content-Disposition 含文件名）'},
-    {method:'GET',path:'/api/ai/audit',query:{entryId:'可选，只看某条账单',limit:'可选，默认 100，最大 500'},description:'操作记录（新增/修改/删除，含前后快照）'}
+    {method:'GET',path:'/api/ai/audit',query:{entryId:'可选，只看某条账单',limit:'可选，默认 100，最大 500',offset:'可选，偏移量，默认 0'},description:'操作记录（新增/修改/删除，含前后快照）'}
   ];
   const entryFields={id:'账单编号',kind:'income=收入，expense=支出',amountCents:'金额（分）',amountYuan:'金额（元）',date:'日期 YYYY-MM-DD',reason:'事由',operator:'经办人（支出必填）',note:'备注',createdAt:'创建时间',createdBy:'登记人',updatedAt:'最近修改时间',updatedBy:'最近修改人',version:'版本号',attachments:'凭据列表 [{id,name,mime,downloadPath}]'};
   const examples={curl:[
@@ -203,6 +213,39 @@ ${d.examples.curl.join('\n')}
 \`\`\`
 `;
 }
+// 简易固定窗口限速（内存计数），用于登录与 AI 接口。
+const rateBuckets=new Map();
+function rateLimit(key,limit,windowMs){
+ const now=Date.now();
+ let b=rateBuckets.get(key);
+ if(!b||b.reset<=now){b={count:0,reset:now+windowMs};rateBuckets.set(key,b);}
+ b.count++;
+ if(rateBuckets.size>5000)for(const [k,v] of rateBuckets)if(v.reset<=now)rateBuckets.delete(k);
+ return {ok:b.count<=limit,remaining:Math.max(0,limit-b.count),retryAfter:Math.max(1,Math.ceil((b.reset-now)/1000))};
+}
+function clearRateLimit(key){rateBuckets.delete(key);}
+function clientIp(req){
+ if(TRUST_PROXY){const x=String(req.headers['x-forwarded-for']||'').split(',')[0].trim();if(x)return x;}
+ return req.socket.remoteAddress||'unknown';
+}
+// 极验 GeeTest v4 二次校验：sign_token = HMAC-SHA256(lot_number, captcha_key)。
+async function verifyGeetest(b){
+ if(!GEETEST_ENABLED)return true;
+ const lot_number=String(b.lot_number||''),captcha_output=String(b.captcha_output||''),pass_token=String(b.pass_token||''),gen_time=String(b.gen_time||'');
+ if(!lot_number||!captcha_output||!pass_token||!gen_time)return false;
+ const sign_token=crypto.createHmac('sha256',GEETEST_CAPTCHA_KEY).update(lot_number).digest('hex');
+ try{
+  const r=await fetch('https://gcaptcha4.geetest.com/validate?captcha_id='+encodeURIComponent(GEETEST_CAPTCHA_ID),{
+   method:'POST',
+   headers:{'content-type':'application/x-www-form-urlencoded'},
+   body:new URLSearchParams({lot_number,captcha_output,pass_token,gen_time,sign_token}),
+   signal:AbortSignal.timeout(5000)
+  });
+  if(!r.ok)return false;
+  const d=await r.json().catch(()=>null);
+  return !!(d&&d.result==='success');
+ }catch(e){console.warn('[geetest] validate error:',e.message);return false;}
+}
 function parseAttachment(a) { const m=String(a.data||'').match(/^data:(image\/(?:png|jpeg|webp)|application\/pdf);base64,([\s\S]+)$/); if(!m)return null; const buf=Buffer.from(m[2],'base64'); if(buf.length>4e6)throw Error('Attachment exceeds 4MB'); return {name:String(a.name||'').slice(0,120),buf,mime:m[1]}; }
 function storeUploads(uploads) { const files=[]; for(const u of uploads.slice(0,5)){ const ext=u.mime.split('/')[1].replace('jpeg','jpg'),f=crypto.randomUUID()+'.'+ext; fs.writeFileSync(path.join(FILES,f),u.buf); files.push({name:String(u.name||f).slice(0,120),file:f,mime:u.mime}); } return files; }
 function createEntryRecord(d,uploads) { const id=crypto.randomUUID(),at=new Date().toISOString(),files=storeUploads(uploads||[]); transaction(()=>{ db.prepare('INSERT INTO entries(id,kind,amount_cents,reason,date,note,operator,created_at,created_by) VALUES(?,?,?,?,?,?,?,?,?)').run(id,d.kind,d.amountCents,String(d.reason).slice(0,160),d.date,String(d.note||'').slice(0,1000),String(d.operator||'').slice(0,120),at,d.createdBy); for(const f of files)db.prepare('INSERT INTO attachments VALUES(?,?,?,?,?)').run(crypto.randomUUID(),id,f.name,f.file,f.mime); db.prepare('INSERT INTO audit(entry_id,action,by_user,at,after_state) VALUES(?,?,?,?,?)').run(id,'create',d.createdBy,at,snap(entry(id))); }); return id; }
@@ -218,6 +261,10 @@ const server=http.createServer(async(req,res)=>{
    if(req.method!=='GET')return send(res,405,{error:'Method not allowed'});
    const auth=String(req.headers.authorization||'').match(/^Bearer\s+(\S+)$/i);
    const tok=auth?apiToken(auth[1]):null;
+   const rl=tok?rateLimit('ai:'+tok.id,AI_RATE_LIMIT,60000):rateLimit('ai-ip:'+clientIp(req),AI_AUTH_RATE_LIMIT,60000);
+   res.setHeader('x-ratelimit-limit',String(tok?AI_RATE_LIMIT:AI_AUTH_RATE_LIMIT));
+   res.setHeader('x-ratelimit-remaining',String(rl.remaining));
+   if(!rl.ok){res.setHeader('retry-after',String(rl.retryAfter));return send(res,429,{error:'Rate limit exceeded',retryAfter:rl.retryAfter});}
    if(!tok){res.setHeader('www-authenticate','Bearer');return send(res,401,{error:'Valid Bearer token required'});}
    const base=(PUBLIC_URL||((req.headers['x-forwarded-proto']||'http')+'://'+(req.headers.host||'localhost'))).replace(/\/+$/,'');
    if(url.pathname==='/api/ai/help'){
@@ -247,7 +294,8 @@ const server=http.createServer(async(req,res)=>{
    }
    if(url.pathname==='/api/ai/audit'){
     const limit=Math.min(500,Math.max(1,Number.parseInt(url.searchParams.get('limit'),10)||100));
-    return send(res,200,aiAuditRows(url.searchParams.get('entryId'),limit));
+    const offset=Math.max(0,Number.parseInt(url.searchParams.get('offset'),10)||0);
+    return send(res,200,aiAuditRows(url.searchParams.get('entryId'),limit,offset));
    }
    return send(res,404,{error:'Not found'});
   }
@@ -269,7 +317,7 @@ const server=http.createServer(async(req,res)=>{
    res.writeHead(200,{'content-type':'application/octet-stream','cache-control':'public, max-age=86400'});return fs.createReadStream(file).pipe(res);
   }
   if(req.method==='GET'&&url.pathname==='/api/setup-status')return send(res,200,{setup:db.prepare('SELECT count(*) n FROM users').get().n===0});
-  if(req.method==='GET'&&url.pathname==='/api/config'){res.setHeader('cache-control','no-store');return send(res,200,{kratos:{enabled:KRATOS_ENABLED}});}
+  if(req.method==='GET'&&url.pathname==='/api/config'){res.setHeader('cache-control','no-store');return send(res,200,{kratos:{enabled:KRATOS_ENABLED},geetest:{enabled:GEETEST_ENABLED,captchaId:GEETEST_ENABLED?GEETEST_CAPTCHA_ID:''}});}
   if(req.method==='GET'&&url.pathname==='/api/kratos/login'){
    if(!KRATOS_ENABLED)return send(res,404,{error:'Kratos SSO not enabled'});
    if(!kratosReady()){res.writeHead(302,{location:'/'});return res.end();}
@@ -290,7 +338,16 @@ const server=http.createServer(async(req,res)=>{
    const b=await readBody(req);if(!b.admin||!b.viewer||b.admin===b.viewer||String(b.adminPassword).length<10||String(b.viewerPassword).length<10)throw Error('Use distinct usernames and passwords of at least 10 characters');
    transaction(()=>{db.prepare('INSERT INTO users VALUES(?,?,?,?)').run(crypto.randomUUID(),b.admin,hash(b.adminPassword),'admin');db.prepare('INSERT INTO users VALUES(?,?,?,?)').run(crypto.randomUUID(),b.viewer,hash(b.viewerPassword),'viewer');});return send(res,200,{});
   }
-  if(req.method==='POST'&&url.pathname==='/api/login'){const b=await readBody(req),u=db.prepare('SELECT * FROM users WHERE name=?').get(b.username);if(!u||!valid(String(b.password||''),u.pass))return send(res,401,{error:'Invalid username or password'});issueSession(res,{userId:u.id});return send(res,200,{});}
+  if(req.method==='POST'&&url.pathname==='/api/login'){
+   const ip=clientIp(req),rl=rateLimit('login:'+ip,LOGIN_RATE_LIMIT,LOGIN_RATE_WINDOW_MS);
+   if(!rl.ok){res.setHeader('retry-after',String(rl.retryAfter));return send(res,429,{error:`登录尝试过于频繁，请 ${rl.retryAfter} 秒后再试`,retryAfter:rl.retryAfter});}
+   const b=await readBody(req);
+   if(GEETEST_ENABLED&&!await verifyGeetest(b))return send(res,400,{error:'人机验证失败，请重新验证',captcha:true});
+   const u=db.prepare('SELECT * FROM users WHERE name=?').get(b.username);
+   if(!u||!valid(String(b.password||''),u.pass))return send(res,401,{error:'Invalid username or password'});
+   clearRateLimit('login:'+ip);
+   issueSession(res,{userId:u.id});return send(res,200,{});
+  }
   if(req.method==='POST'&&url.pathname==='/api/logout'){
    sessions.delete(sid);res.setHeader('set-cookie','sid=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/');
    // 浏览器仍持有 Kratos 会话时，前端需一并跳转 Kratos 登出，否则自动识别会立刻重新登录。
@@ -410,7 +467,15 @@ const server=http.createServer(async(req,res)=>{
   if(req.method==='POST'&&url.pathname==='/api/password'){
    if(user.role!=='admin')return send(res,403,{error:'Admin required'});const b=await readBody(req),target=db.prepare('SELECT * FROM users WHERE role=?').get(b.role);if(!target||String(b.password||'').length<10)throw Error('Password must be at least 10 characters');db.prepare('UPDATE users SET pass=? WHERE id=?').run(hash(b.password),target.id);for(const [t,s] of sessions)if(s&&s.userId===target.id)sessions.delete(t);db.prepare('UPDATE api_tokens SET revoked_at=? WHERE user_key=? AND revoked_at IS NULL').run(new Date().toISOString(),'u:'+target.id);return send(res,200,{});
   }
-  if(req.method==='GET'&&url.pathname==='/api/audit'){const entryId=url.searchParams.get('entryId');const rows=db.prepare('SELECT a.id,a.entry_id entryId,a.action,a.by_user by,a.at,a.before_state before_state,a.after_state after_state,e.reason,e.kind,e.amount_cents,e.date FROM audit a LEFT JOIN entries e ON e.id=a.entry_id'+(entryId?' WHERE a.entry_id=?':'')+' ORDER BY a.id DESC').all(...(entryId?[entryId]:[]));return send(res,200,rows.map(a=>({id:a.id,entryId:a.entryId,action:a.action,by:a.by,at:a.at,before:a.before_state?JSON.parse(a.before_state):null,after:a.after_state?JSON.parse(a.after_state):null,reason:a.reason,kind:a.kind,amountCents:a.amount_cents,date:a.date})));}
+  if(req.method==='GET'&&url.pathname==='/api/audit'){
+   const entryId=url.searchParams.get('entryId')||'';
+   const pageSize=Math.min(200,Math.max(1,Number.parseInt(url.searchParams.get('pageSize'),10)||20));
+   const total=db.prepare('SELECT count(*) n FROM audit'+(entryId?' WHERE entry_id=?':'')).get(...(entryId?[entryId]:[])).n;
+   const pages=Math.max(1,Math.ceil(total/pageSize));
+   const page=Math.min(pages,Math.max(1,Number.parseInt(url.searchParams.get('page'),10)||1));
+   const rows=aiAuditRows(entryId,pageSize,(page-1)*pageSize);
+   return send(res,200,{rows,total,page,pageSize,pages});
+  }
   return send(res,404,{error:'Not found'});
  }catch(e){if(!res.headersSent)send(res,400,{error:e.message||'Request failed'});else try{res.destroy()}catch{}}
 });
