@@ -149,7 +149,7 @@ function apiToken(t) {
   return row;
 }
 function aiEntry(e) {
-  return {id:e.id,kind:e.kind,amountCents:e.amountCents,amountYuan:e.amountCents/100,reason:e.reason,date:e.date,note:e.note,operator:e.operator,createdAt:e.createdAt,createdBy:e.createdBy,updatedAt:e.updatedAt,updatedBy:e.updatedBy,version:e.version,attachments:e.attachments.map(a=>({id:a.id,name:a.name,mime:attMime(a)}))};
+  return {id:e.id,kind:e.kind,amountCents:e.amountCents,amountYuan:e.amountCents/100,reason:e.reason,date:e.date,note:e.note,operator:e.operator,createdAt:e.createdAt,createdBy:e.createdBy,updatedAt:e.updatedAt,updatedBy:e.updatedBy,version:e.version,attachments:e.attachments.map(a=>({id:a.id,name:a.name,mime:attMime(a),downloadPath:`/api/ai/entries/${e.id}/receipt/${a.id}`}))};
 }
 function aiHistory(entryId) {
   return db.prepare('SELECT action,by_user by,at,before_state,after_state FROM audit WHERE entry_id=? ORDER BY id').all(entryId).map(a=>({action:a.action,by:a.by,at:a.at,before:a.before_state?JSON.parse(a.before_state):null,after:a.after_state?JSON.parse(a.after_state):null}));
@@ -162,18 +162,20 @@ function aiDocs(base) {
     '只读接口，使用请求头 Authorization: Bearer <token> 鉴权；令牌由协会成员登录网页后生成。',
     '仅返回未标记删除的账单。balanceCents 为全部账单的当前总结余；incomeCents / expenseCents 为筛选期间合计。',
     '金额同时提供 amountCents（分，整数，100=1 元）与 amountYuan（元，数字）。日期为 YYYY-MM-DD，时间为 ISO 8601（UTC）。',
-    '凭据附件仅返回元数据（id、name、mime），不提供二进制内容。'
+    'attachments 中每项包含凭据元数据（id、name、mime）及 downloadPath；通过下载接口可获取原始文件（图片/PDF），便于 AI 下载到本地做 OCR 校验。'
   ];
   const endpoints=[
     {method:'GET',path:'/api/ai/help',query:{format:'json（默认）或 markdown'},description:'接口说明（本内容）'},
     {method:'GET',path:'/api/ai/ledger',query:{from:'可选，开始日期 YYYY-MM-DD',to:'可选，结束日期 YYYY-MM-DD'},description:'按日期筛选的全部账单（按日期升序）及期间收支合计、当前结余'},
     {method:'GET',path:'/api/ai/entries/{id}',description:'单条账单详情，含凭据元数据与操作历史 history'},
+    {method:'GET',path:'/api/ai/entries/{entryId}/receipt/{attachmentId}',description:'下载凭据原始文件（按原 MIME 返回图片或 PDF 二进制，响应头 Content-Disposition 含文件名）'},
     {method:'GET',path:'/api/ai/audit',query:{entryId:'可选，只看某条账单',limit:'可选，默认 100，最大 500'},description:'操作记录（新增/修改/删除，含前后快照）'}
   ];
-  const entryFields={id:'账单编号',kind:'income=收入，expense=支出',amountCents:'金额（分）',amountYuan:'金额（元）',date:'日期 YYYY-MM-DD',reason:'事由',operator:'经办人（支出必填）',note:'备注',createdAt:'创建时间',createdBy:'登记人',updatedAt:'最近修改时间',updatedBy:'最近修改人',version:'版本号',attachments:'凭据列表 [{id,name,mime}]'};
+  const entryFields={id:'账单编号',kind:'income=收入，expense=支出',amountCents:'金额（分）',amountYuan:'金额（元）',date:'日期 YYYY-MM-DD',reason:'事由',operator:'经办人（支出必填）',note:'备注',createdAt:'创建时间',createdBy:'登记人',updatedAt:'最近修改时间',updatedBy:'最近修改人',version:'版本号',attachments:'凭据列表 [{id,name,mime,downloadPath}]'};
   const examples={curl:[
     `curl -H "Authorization: Bearer <token>" "${base}/api/ai/ledger?from=2026-01-01&to=2026-12-31"`,
     `curl -H "Authorization: Bearer <token>" "${base}/api/ai/entries/<id>"`,
+    `curl -H "Authorization: Bearer <token>" "${base}/api/ai/entries/<entryId>/receipt/<attachmentId>" -o receipt.jpg`,
     `curl -H "Authorization: Bearer <token>" "${base}/api/ai/help?format=markdown"`
   ]};
   return {name:'协会会费账务 AI 查账接口',baseUrl:base,auth:'Authorization: Bearer <token>',readOnly:true,currency:'CNY',notes,endpoints,entryFields,examples};
@@ -231,9 +233,16 @@ const server=http.createServer(async(req,res)=>{
     const balance=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE -amount_cents END),0) n FROM entries WHERE deleted=0").get().n;
     return send(res,200,{generatedAt:new Date().toISOString(),currency:'CNY',filters:{from:from||null,to:to||null},count:entries.length,balanceCents:balance,incomeCents:p.income,expenseCents:p.expense,entries});
    }
-   const aiEntryMatch=url.pathname.match(/^\/api\/ai\/entries\/([\w-]+)$/);
+   const aiEntryMatch=url.pathname.match(/^\/api\/ai\/entries\/([\w-]+)(?:\/receipt\/([\w-]+))?$/);
    if(aiEntryMatch){
     const e=entry(aiEntryMatch[1]);if(!e||e.deleted)return send(res,404,{error:'Entry not found'});
+    if(aiEntryMatch[2]){
+     const a=e.attachments.find(x=>x.id===aiEntryMatch[2]);if(!a)return send(res,404,{error:'Receipt not found'});
+     const file=path.join(FILES,a.file);if(!fs.existsSync(file))return send(res,404,{error:'Receipt file missing'});
+     const name=a.name||a.file,ascii=name.replace(/[^\x20-\x7e]/g,'_').replace(/["\\]/g,'_');
+     res.writeHead(200,{'content-type':attMime(a),'content-length':fs.statSync(file).size,'content-disposition':`attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`,'cache-control':'private, no-store','x-content-type-options':'nosniff'});
+     return fs.createReadStream(file).pipe(res);
+    }
     return send(res,200,{...aiEntry(e),history:aiHistory(e.id)});
    }
    if(url.pathname==='/api/ai/audit'){

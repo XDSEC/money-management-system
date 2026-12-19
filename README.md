@@ -57,7 +57,8 @@ Bearer Token 并交给 AI 助手使用。令牌只显示一次，可设置有效
 
 - `GET /api/ai/help`：接口说明；`?format=markdown` 返回 Markdown 文本，便于直接提供给 AI
 - `GET /api/ai/ledger?from=YYYY-MM-DD&to=YYYY-MM-DD`：筛选期间全部未删除账单（按日期升序）、收支合计与当前结余
-- `GET /api/ai/entries/{id}`：单条账单详情（含凭据名称与操作历史）
+- `GET /api/ai/entries/{id}`：单条账单详情（含凭据元数据与操作历史）
+- `GET /api/ai/entries/{entryId}/receipt/{attachmentId}`：下载凭据原始文件（图片/PDF 二进制，可用于 OCR 校验）
 - `GET /api/ai/audit?entryId={id}&limit=100`：操作记录
 
 示例：
@@ -67,7 +68,8 @@ curl -H "Authorization: Bearer lgr_xxx" "https://ledger.example.com/api/ai/ledge
 curl -H "Authorization: Bearer lgr_xxx" "https://ledger.example.com/api/ai/help?format=markdown"
 ```
 
-金额以 `amountCents`（分，整数）和 `amountYuan`（元）同时给出；凭据附件仅提供元数据，不提供文件内容。
+金额以 `amountCents`（分，整数）和 `amountYuan`（元）同时给出；每条凭据的 `downloadPath` 指向下载地址，
+AI 可将原始图片/PDF 下载到本地后自行 OCR 校验。
 
 ## 接入 Ory Kratos 统一账号登录（可选）
 
