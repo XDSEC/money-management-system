@@ -8,6 +8,9 @@ pipeline {
 
         stage('Install & Sanity') {
             steps {
+                sh 'npm install --global corepack@latest'
+                sh 'corepack enable'
+                sh 'corepack prepare pnpm@latest --activate'
                 sh 'pnpm install --frozen-lockfile'
                 sh 'node --check server.js'
             }
