@@ -245,7 +245,28 @@ const server=http.createServer(async(req,res)=>{
    const history=db.prepare('SELECT action,by_user by,at,before_state,after_state FROM audit WHERE entry_id=? ORDER BY id').all(e.id).map(a=>({action:a.action,by:a.by,at:a.at,before:a.before_state?JSON.parse(a.before_state):null,after:a.after_state?JSON.parse(a.after_state):null}));return send(res,200,{...e,history});
   }
   if(m&&req.method==='PATCH'){
-   if(user.role!=='admin')return send(res,403,{error:'Admin required'});const old=entry(m[1]);if(!old)return send(res,404,{error:'Entry not found'});const b=await readBody(req),n={...old,...b};
+   if(user.role!=='admin')return send(res,403,{error:'Admin required'});
+   // 重命名凭据附件：只允许修改不含扩展名的文件名，扩展名保持原样。
+   if(m[2]){
+    const oldEntry=entry(m[1]);if(!oldEntry||oldEntry.deleted)return send(res,404,{error:'Entry not found'});
+    const att=oldEntry.attachments.find(x=>x.id===m[2]);if(!att)return send(res,404,{error:'Receipt not found'});
+    const b=await readBody(req),dot=att.name.lastIndexOf('.'),ext=dot>0?att.name.slice(dot):'';
+    let base=String(b.name??'').trim();
+    if(!base)throw Error('Filename required');
+    if(/[\\/\u0000-\u001f\u007f]/.test(base))throw Error('Filename contains invalid characters');
+    if(ext&&base.toLowerCase().endsWith(ext.toLowerCase()))base=base.slice(0,-ext.length).trim();
+    if(!base)throw Error('Filename required');
+    const newName=base.slice(0,Math.max(1,120-ext.length))+ext;
+    if(newName===att.name)return send(res,200,{id:att.id,name:newName});
+    const at=new Date().toISOString();
+    transaction(()=>{
+     db.prepare('UPDATE attachments SET name=? WHERE id=? AND entry_id=?').run(newName,att.id,oldEntry.id);
+     db.prepare('UPDATE entries SET updated_at=?,updated_by=?,version=version+1 WHERE id=?').run(at,user.name,oldEntry.id);
+     db.prepare('INSERT INTO audit(entry_id,action,by_user,at,before_state,after_state) VALUES(?,?,?,?,?,?)').run(oldEntry.id,'update',user.name,at,snap(oldEntry),snap(entry(oldEntry.id)));
+    });
+    return send(res,200,{id:att.id,name:newName});
+   }
+   const old=entry(m[1]);if(!old)return send(res,404,{error:'Entry not found'});const b=await readBody(req),n={...old,...b};
    if(!['income','expense'].includes(n.kind)||!n.reason||!/^\d{4}-\d{2}-\d{2}$/.test(n.date)||n.kind==='expense'&&!String(n.operator||'').trim())throw Error('Check type, date, reason and operator');const at=new Date().toISOString();
    transaction(()=>{db.prepare('UPDATE entries SET kind=?,amount_cents=?,reason=?,date=?,note=?,operator=?,updated_at=?,updated_by=?,version=version+1 WHERE id=?').run(n.kind,b.amount===undefined?old.amountCents:cents(b.amount),String(n.reason).slice(0,160),n.date,String(n.note||'').slice(0,1000),String(n.operator||'').slice(0,120),at,user.name,old.id);db.prepare('INSERT INTO audit(entry_id,action,by_user,at,before_state,after_state) VALUES(?,?,?,?,?,?)').run(old.id,'update',user.name,at,snap(old),snap(entry(old.id)));});return send(res,200,entry(old.id));
   }
