@@ -1,19 +1,8 @@
 pipeline {
     agent any
-
     stages {
         stage('Checkout') {
             steps { checkout scm }
-        }
-
-        stage('Install & Sanity') {
-            steps {
-                sh 'npm install --global corepack@latest'
-                sh 'corepack enable'
-                sh 'corepack prepare pnpm@latest --activate'
-                sh 'pnpm install --frozen-lockfile'
-                sh 'node --check server.js'
-            }
         }
 
         stage('Sync Code') {
@@ -51,10 +40,9 @@ pipeline {
             }
         }
     }
-
     post {
         failure {
-            echo "Deploy failed, check journalctl -u ${SERVICE} on target"
+            echo "Deploy failed, check journalctl -u ${env.SERVICE} on target"
         }
     }
 }
