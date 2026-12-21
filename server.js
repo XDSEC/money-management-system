@@ -101,7 +101,7 @@ let kratosInflight=0;
 function sessionUser(sess) {
   if(!sess) return null;
   if(sess.userId){ const u=db.prepare('SELECT * FROM users WHERE id=?').get(sess.userId); return u?{id:u.id,name:u.name,role:u.role,via:'local',key:'u:'+u.id}:null; }
-  if(sess.kratos){ if(sess.kratos.expiresAt&&Date.now()>sess.kratos.expiresAt)return null; return {id:null,name:sess.kratos.name,role:'viewer',via:'kratos',key:'k:'+(sess.kratos.id||sess.kratos.name)}; }
+  if(sess.kratos){ if(sess.kratos.expiresAt&&Date.now()>sess.kratos.expiresAt)return null; const role=kratosIsAdmin(sess.kratos)?'admin':'viewer'; return {id:null,name:sess.kratos.name,role,via:'kratos',key:'k:'+(sess.kratos.id||sess.kratos.name),kratosIdentity:{id:sess.kratos.id,identifiers:sess.kratos.identifiers||[]}}; }
   return null;
 }
 function issueSession(res,payload) {
@@ -117,6 +117,41 @@ function kratosName(identity) {
   if(typeof t.name==='string'&&t.name.trim())return clean(t.name);
   if(t.name&&typeof t.name==='object'){ const n=[t.name.first,t.name.last].filter(x=>typeof x==='string'&&x.trim()).join(' ').trim(); if(n)return clean(n); }
   return '成员 '+String(identity&&identity.id||'').slice(0,8);
+}
+// Kratos 管理员的匹配字段：身份 ID、邮箱、用户名（不含可随意修改的显示名）。
+function stripCtrl(s) {
+  let out='';
+  for(const ch of String(s)){ const c=ch.charCodeAt(0); if(c>=32&&c!==127)out+=ch; }
+  return out;
+}
+function kratosIdentityKeys(identity) {
+  const keys=new Set(),add=v=>{ if(typeof v==='string'){ const s=stripCtrl(v).trim().toLowerCase(); if(s)keys.add(s); } };
+  add(identity&&identity.id);
+  const t=(identity&&typeof identity.traits==='object'&&identity.traits)||{};
+  for(const v of [t.email,t.username,t.preferred_username]) add(v);
+  return [...keys];
+}
+function normalizeKratosAdminList(input) {
+  const out=[],seen=new Set();
+  for(const raw of Array.isArray(input)?input:[]){
+    const value=stripCtrl(raw??'').trim();
+    if(!value||value.length>200)continue;
+    const key=value.toLowerCase();
+    if(seen.has(key))continue;
+    seen.add(key);out.push(value);
+    if(out.length>=100)break;
+  }
+  return out;
+}
+function kratosAdminIdentities() {
+  try { return normalizeKratosAdminList(JSON.parse(getSetting('kratos.adminIdentities','[]'))); } catch { return []; }
+}
+function kratosIsAdmin(who) {
+  const admins=kratosAdminIdentities();
+  if(!admins.length)return false;
+  const allowed=new Set(admins.map(x=>x.toLowerCase()));
+  if(who&&who.id&&allowed.has(String(who.id).toLowerCase()))return true;
+  return (who&&who.identifiers||[]).some(x=>allowed.has(String(x).toLowerCase()));
 }
 // 返回 {state:'valid',who} / {state:'invalid'} / {state:'error'}。
 // 只有明确无效（401/403 或 active===false）才做短暂负缓存；网络错误不缓存，避免 Kratos 抖动导致静默失效。
@@ -139,7 +174,7 @@ async function kratosWhoami(token) {
     if(identity.state&&identity.state!=='active')return invalid();
     const exp=s.expires_at?Date.parse(s.expires_at):NaN;
     if(Number.isFinite(exp)&&exp<=Date.now())return invalid();
-    return {state:'valid',who:{id:String(identity.id),name:kratosName(identity),expiresAt:Number.isFinite(exp)?exp:Date.now()+KRATOS_DEFAULT_TTL_MS}};
+    return {state:'valid',who:{id:String(identity.id),name:kratosName(identity),identifiers:kratosIdentityKeys(identity),expiresAt:Number.isFinite(exp)?exp:Date.now()+KRATOS_DEFAULT_TTL_MS}};
   } catch { return {state:'error'}; }
   finally { kratosInflight--; }
 }
@@ -152,7 +187,7 @@ async function kratosAutoLogin(req,res) {
   const r=await kratosWhoami(token);
   if(r.state!=='valid')return null;
   issueSession(res,{kratos:r.who});
-  return {id:null,name:r.who.name,role:'viewer',via:'kratos',key:'k:'+r.who.id};
+  return {id:null,name:r.who.name,role:kratosIsAdmin(r.who)?'admin':'viewer',via:'kratos',key:'k:'+r.who.id,kratosIdentity:{id:r.who.id,identifiers:r.who.identifiers||[]}};
 }
 // v0.5.x 的登出不读 return_to，落点由 kratos.yml 的 logout.after.default_browser_return_url 决定。
 function kratosLogoutUrl() { return KRATOS_BROWSER_URL+KRATOS_LOGOUT_PATH+'?return_to='+encodeURIComponent(PUBLIC_URL+'/'); }
@@ -775,7 +810,9 @@ const server=http.createServer(async(req,res)=>{
    db.prepare('UPDATE api_tokens SET revoked_at=? WHERE id=?').run(new Date().toISOString(),row.id);
    return send(res,200,{});
   }
-  if(req.method==='GET'&&url.pathname==='/api/me'){res.setHeader('cache-control','no-store');return send(res,200,{role:user.role,name:user.name,via:user.via||'local'});}
+  if(req.method==='GET'&&url.pathname==='/api/me'){res.setHeader('cache-control','no-store');const out={role:user.role,name:user.name,via:user.via||'local'};if(user.via==='kratos'&&user.kratosIdentity)out.kratosIdentity=user.kratosIdentity;return send(res,200,out);}
+  if(req.method==='GET'&&url.pathname==='/api/kratos/settings'){if(user.role!=='admin')return send(res,403,{error:'Admin required'});return send(res,200,{enabled:KRATOS_ENABLED,adminIdentities:kratosAdminIdentities()});}
+  if(req.method==='PUT'&&url.pathname==='/api/kratos/settings'){if(user.role!=='admin')return send(res,403,{error:'Admin required'});const b=await readBody(req),list=normalizeKratosAdminList(b.adminIdentities);setSetting('kratos.adminIdentities',JSON.stringify(list));return send(res,200,{adminIdentities:list});}
   if(req.method==='GET'&&url.pathname==='/api/bot/settings'){if(user.role!=='admin')return send(res,403,{error:'Admin required'});return send(res,200,{adminQqs:getBotAdmins(),connected:bot.isConnected()});}
   if(req.method==='PUT'&&url.pathname==='/api/bot/settings'){if(user.role!=='admin')return send(res,403,{error:'Admin required'});const b=await readBody(req);const list=[...new Set((Array.isArray(b.adminQqs)?b.adminQqs:[]).map(x=>String(x).trim()).filter(x=>/^\d{5,12}$/.test(x)))].slice(0,100);setSetting('bot.adminQqs',JSON.stringify(list));return send(res,200,{adminQqs:list});}
   if(req.method==='GET'&&url.pathname==='/api/ledger'){
