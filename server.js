@@ -344,16 +344,16 @@ function prepareUploads(uploads) {
     return { name: String(u.name || f).slice(0, 120), file: f, mime: u.mime, buf: u.buf, sha256: hashBuf(u.buf), size: u.buf.length };
   });
 }
-function duplicateConflicts(files) {
-  const conflicts = [], seen = new Map();
+function duplicateConflicts(files, ignoreAttachmentIds) {
+  const conflicts = [], seen = new Map(), ignore = ignoreAttachmentIds instanceof Set ? ignoreAttachmentIds : null;
   for (const f of files) {
     if (seen.has(f.sha256)) conflicts.push({ source: 'batch', name: f.name, duplicateOf: seen.get(f.sha256) });
     else seen.set(f.sha256, f.name);
   }
   const hashes = [...new Set(files.map(f => f.sha256))];
   if (hashes.length) {
-    const rows = db.prepare(`SELECT a.name attName,a.sha256,e.id entryId,e.reason,e.date,e.kind,e.amount_cents,e.deleted FROM attachments a JOIN entries e ON e.id=a.entry_id WHERE a.sha256 IN (${hashes.map(() => '?').join(',')}) ORDER BY e.date DESC,e.created_at DESC`).all(...hashes);
-    for (const f of files) for (const r of rows) if (r.sha256 === f.sha256) conflicts.push({ source: 'entry', entryId: r.entryId, reason: r.reason, date: r.date, kind: r.kind, amountCents: r.amount_cents, deleted: !!r.deleted, attName: r.attName, uploadName: f.name });
+    const rows = db.prepare(`SELECT a.id attId,a.name attName,a.sha256,e.id entryId,e.reason,e.date,e.kind,e.amount_cents,e.deleted FROM attachments a JOIN entries e ON e.id=a.entry_id WHERE a.sha256 IN (${hashes.map(() => '?').join(',')}) ORDER BY e.date DESC,e.created_at DESC`).all(...hashes);
+    for (const f of files) for (const r of rows) if (r.sha256 === f.sha256 && !(ignore && ignore.has(r.attId))) conflicts.push({ source: 'entry', entryId: r.entryId, reason: r.reason, date: r.date, kind: r.kind, amountCents: r.amount_cents, deleted: !!r.deleted, attName: r.attName, uploadName: f.name });
   }
   return conflicts;
 }
@@ -816,23 +816,26 @@ const server=http.createServer(async(req,res)=>{
   if(req.method==='GET'&&url.pathname==='/api/bot/settings'){if(user.role!=='admin')return send(res,403,{error:'Admin required'});return send(res,200,{adminQqs:getBotAdmins(),connected:bot.isConnected()});}
   if(req.method==='PUT'&&url.pathname==='/api/bot/settings'){if(user.role!=='admin')return send(res,403,{error:'Admin required'});const b=await readBody(req);const list=[...new Set((Array.isArray(b.adminQqs)?b.adminQqs:[]).map(x=>String(x).trim()).filter(x=>/^\d{5,12}$/.test(x)))].slice(0,100);setSetting('bot.adminQqs',JSON.stringify(list));return send(res,200,{adminQqs:list});}
   if(req.method==='GET'&&url.pathname==='/api/ledger'){
-   const from=url.searchParams.get('from')||'0000',to=url.searchParams.get('to')||'9999';
+   const from=url.searchParams.get('from')||'0000',to=url.searchParams.get('to')||'9999',operator=(url.searchParams.get('operator')||'').trim();
+   const where='deleted=0 AND date>=? AND date<=?'+(operator?' AND operator=?':''),args=operator?[from,to,operator]:[from,to];
    // 分页参数：page 从 1 开始，pageSize 默认 20、限制在 1~200；统计始终按整个筛选区间计算。
    const pageSize=Math.min(200,Math.max(1,Number.parseInt(url.searchParams.get('pageSize'),10)||20));
-   const total=db.prepare('SELECT count(*) n FROM entries WHERE deleted=0 AND date>=? AND date<=?').get(from,to).n;
+   const total=db.prepare('SELECT count(*) n FROM entries WHERE '+where).get(...args).n;
    const pages=Math.max(1,Math.ceil(total/pageSize));
    const page=Math.min(pages,Math.max(1,Number.parseInt(url.searchParams.get('page'),10)||1));
-   const rows=db.prepare('SELECT id FROM entries WHERE deleted=0 AND date>=? AND date<=? ORDER BY date DESC,created_at DESC LIMIT ? OFFSET ?').all(from,to,pageSize,(page-1)*pageSize).map(x=>entry(x.id));
-   const p=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE 0 END),0) income,COALESCE(SUM(CASE WHEN kind='expense' THEN amount_cents ELSE 0 END),0) expense FROM entries WHERE deleted=0 AND date>=? AND date<=?").get(from,to);
+   const rows=db.prepare('SELECT id FROM entries WHERE '+where+' ORDER BY date DESC,created_at DESC LIMIT ? OFFSET ?').all(...args,pageSize,(page-1)*pageSize).map(x=>entry(x.id));
+   const p=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE 0 END),0) income,COALESCE(SUM(CASE WHEN kind='expense' THEN amount_cents ELSE 0 END),0) expense FROM entries WHERE "+where).get(...args);
    const balance=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE -amount_cents END),0) n FROM entries WHERE deleted=0").get().n;
-   return send(res,200,{rows,balanceCents:balance,incomeCents:p.income,expenseCents:p.expense,total,page,pageSize,pages});
+   const operators=db.prepare("SELECT DISTINCT operator FROM entries WHERE deleted=0 AND operator<>'' ORDER BY operator").all().map(r=>r.operator);
+   return send(res,200,{rows,balanceCents:balance,incomeCents:p.income,expenseCents:p.expense,total,page,pageSize,pages,operators});
   }
   // 一键导出：ZIP 内含「账单.xlsx」（账单表 + 汇总表）与「附件」目录下的全部凭据。
   if(req.method==='GET'&&url.pathname==='/api/export'){
    if(user.role!=='admin')return send(res,403,{error:'Admin required'});
-   const from=url.searchParams.get('from')||'0000',to=url.searchParams.get('to')||'9999';
-   const rows=db.prepare('SELECT id FROM entries WHERE deleted=0 AND date>=? AND date<=? ORDER BY date ASC,created_at ASC').all(from,to).map(x=>entry(x.id));
-   const p=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE 0 END),0) income,COALESCE(SUM(CASE WHEN kind='expense' THEN amount_cents ELSE 0 END),0) expense FROM entries WHERE deleted=0 AND date>=? AND date<=?").get(from,to);
+   const from=url.searchParams.get('from')||'0000',to=url.searchParams.get('to')||'9999',operator=(url.searchParams.get('operator')||'').trim();
+   const where='deleted=0 AND date>=? AND date<=?'+(operator?' AND operator=?':''),args=operator?[from,to,operator]:[from,to];
+   const rows=db.prepare('SELECT id FROM entries WHERE '+where+' ORDER BY date ASC,created_at ASC').all(...args).map(x=>entry(x.id));
+   const p=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE 0 END),0) income,COALESCE(SUM(CASE WHEN kind='expense' THEN amount_cents ELSE 0 END),0) expense FROM entries WHERE "+where).get(...args);
    const balance=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE -amount_cents END),0) n FROM entries WHERE deleted=0").get().n;
    const used=new Set(),files=[];
    for(const e of rows){
@@ -864,7 +867,7 @@ const server=http.createServer(async(req,res)=>{
   if(m&&req.method==='GET'){
    const e=entry(m[1]);if(!e||e.deleted)return send(res,404,{error:'Entry not found'});
    if(m[2]){const a=e.attachments.find(x=>x.id===m[2]);if(!a)return send(res,404,{error:'Receipt not found'});const file=path.join(FILES,a.file);if(!fs.existsSync(file))return send(res,404,{error:'Receipt file missing'});res.setHeader('cache-control','private, no-store');return send(res,200,{name:a.name,mime:attMime(a),data:fs.readFileSync(file).toString('base64')});}
-   const history=db.prepare('SELECT action,by_user by,at,before_state,after_state FROM audit WHERE entry_id=? ORDER BY id').all(e.id).map(a=>({action:a.action,by:a.by,at:a.at,before:a.before_state?JSON.parse(a.before_state):null,after:a.after_state?JSON.parse(a.after_state):null}));return send(res,200,{...e,history});
+   const history=db.prepare('SELECT id,action,by_user by,at,before_state,after_state FROM audit WHERE entry_id=? ORDER BY id').all(e.id).map(a=>({id:a.id,action:a.action,by:a.by,at:a.at,before:a.before_state?JSON.parse(a.before_state):null,after:a.after_state?JSON.parse(a.after_state):null}));return send(res,200,{...e,history});
   }
   if(m&&req.method==='PATCH'){
    if(user.role!=='admin')return send(res,403,{error:'Admin required'});
@@ -889,9 +892,40 @@ const server=http.createServer(async(req,res)=>{
     scheduleSnapshotPush();
     return send(res,200,{id:att.id,name:newName});
    }
-   const old=entry(m[1]);if(!old)return send(res,404,{error:'Entry not found'});const b=await readBody(req),n={...old,...b};
-   if(!['income','expense'].includes(n.kind)||!n.reason||!/^\d{4}-\d{2}-\d{2}$/.test(n.date)||n.kind==='expense'&&!String(n.operator||'').trim())throw Error('Check type, date, reason and operator');const at=new Date().toISOString();
-   transaction(()=>{db.prepare('UPDATE entries SET kind=?,amount_cents=?,reason=?,date=?,note=?,operator=?,updated_at=?,updated_by=?,version=version+1 WHERE id=?').run(n.kind,b.amount===undefined?old.amountCents:cents(b.amount),String(n.reason).slice(0,160),n.date,String(n.note||'').slice(0,1000),String(n.operator||'').slice(0,120),at,user.name,old.id);appendAudit(old.id,'update',user.name,at,snap(old),snap(entry(old.id)));});scheduleSnapshotPush();return send(res,200,entry(old.id));
+   const old=entry(m[1]);if(!old||old.deleted)return send(res,404,{error:'Entry not found'});const b=await readBody(req),n={...old,...b};
+   if(!['income','expense'].includes(n.kind)||!n.reason||!/^\d{4}-\d{2}-\d{2}$/.test(n.date)||n.kind==='expense'&&!String(n.operator||'').trim())throw Error('Check type, date, reason and operator');
+   const oldIds=new Set(old.attachments.map(a=>a.id));
+   const removeIds=[...new Set((Array.isArray(b.removeAttachmentIds)?b.removeAttachmentIds:[]).map(String))].filter(id=>oldIds.has(id));
+   const uploads=(Array.isArray(b.attachments)?b.attachments:[]).slice(0,5).map(parseAttachment).filter(Boolean);
+   if(old.attachments.length-removeIds.length+uploads.length>5)throw Error('每个收支记录最多保留 5 份凭据');
+   const files=prepareUploads(uploads);
+   if(!b.allowDuplicate){const conflicts=duplicateConflicts(files,new Set(removeIds));if(conflicts.length)throw duplicateError(conflicts);}
+   // 删除凭据时只删除数据库记录，原始文件保留在磁盘上供审计记录查看。
+   for(const f of files) fs.writeFileSync(path.join(FILES,f.file),f.buf);
+   const at=new Date().toISOString();
+   try{
+    transaction(()=>{
+     db.prepare('UPDATE entries SET kind=?,amount_cents=?,reason=?,date=?,note=?,operator=?,updated_at=?,updated_by=?,version=version+1 WHERE id=?').run(n.kind,b.amount===undefined?old.amountCents:cents(b.amount),String(n.reason).slice(0,160),n.date,String(n.note||'').slice(0,1000),String(n.operator||'').slice(0,120),at,user.name,old.id);
+     for(const id of removeIds) db.prepare('DELETE FROM attachments WHERE id=? AND entry_id=?').run(id,old.id);
+     for(const f of files) db.prepare('INSERT INTO attachments(id,entry_id,name,file,mime,sha256,size) VALUES(?,?,?,?,?,?,?)').run(crypto.randomUUID(),old.id,f.name,f.file,f.mime,f.sha256,f.size);
+     appendAudit(old.id,'update',user.name,at,snap(old),snap(entry(old.id)));
+    });
+   }catch(e){for(const f of files){try{fs.unlinkSync(path.join(FILES,f.file))}catch{}}throw e;}
+   scheduleSnapshotPush();return send(res,200,entry(old.id));
+  }
+  if(m&&m[2]&&req.method==='DELETE'){
+   if(user.role!=='admin')return send(res,403,{error:'Admin required'});
+   const old=entry(m[1]);if(!old||old.deleted)return send(res,404,{error:'Entry not found'});
+   const att=old.attachments.find(x=>x.id===m[2]);if(!att)return send(res,404,{error:'Receipt not found'});
+   // 仅删除凭据记录，原始文件保留在磁盘上供审计记录查看。
+   const at=new Date().toISOString();
+   transaction(()=>{
+    db.prepare('DELETE FROM attachments WHERE id=? AND entry_id=?').run(att.id,old.id);
+    db.prepare('UPDATE entries SET updated_at=?,updated_by=?,version=version+1 WHERE id=?').run(at,user.name,old.id);
+    appendAudit(old.id,'update',user.name,at,snap(old),snap(entry(old.id)));
+   });
+   scheduleSnapshotPush();
+   return send(res,200,{});
   }
   if(m&&req.method==='DELETE'){
    if(user.role!=='admin')return send(res,403,{error:'Admin required'});const old=entry(m[1]);if(!old)return send(res,404,{error:'Entry not found'});const at=new Date().toISOString();
@@ -899,6 +933,27 @@ const server=http.createServer(async(req,res)=>{
   }
   if(req.method==='POST'&&url.pathname==='/api/password'){
    if(user.role!=='admin')return send(res,403,{error:'Admin required'});const b=await readBody(req),target=db.prepare('SELECT * FROM users WHERE role=?').get(b.role);if(!target||String(b.password||'').length<10)throw Error('Password must be at least 10 characters');db.prepare('UPDATE users SET pass=? WHERE id=?').run(hash(b.password),target.id);for(const [t,s] of sessions)if(s&&s.userId===target.id)sessions.delete(t);db.prepare('UPDATE api_tokens SET revoked_at=? WHERE user_key=? AND revoked_at IS NULL').run(new Date().toISOString(),'u:'+target.id);return send(res,200,{});
+  }
+  // 查看审计记录中保存的历史凭据原始文件（含已从账单中删除的凭据）。
+  {
+   const auditAttMatch=url.pathname.match(/^\/api\/audit\/(\d+)\/attachment\/([\w-]+)$/);
+   if(auditAttMatch&&req.method==='GET'){
+    const row=db.prepare('SELECT id,before_state,after_state FROM audit WHERE id=?').get(Number(auditAttMatch[1]));
+    if(!row)return send(res,404,{error:'Audit record not found'});
+    const state=url.searchParams.get('state')==='before'?'before':url.searchParams.get('state')==='after'?'after':'';
+    const states=state==='before'?[row.before_state]:state==='after'?[row.after_state]:[row.after_state,row.before_state];
+    let found=null;
+    for(const s of states){
+     if(!s)continue;
+     try{const e=JSON.parse(s);found=(e.attachments||[]).find(a=>a.id===auditAttMatch[2])||null;}catch{}
+     if(found)break;
+    }
+    if(!found||!found.file||path.basename(String(found.file))!==String(found.file))return send(res,404,{error:'Receipt not found'});
+    const fp=path.join(FILES,String(found.file));
+    if(!fs.existsSync(fp))return send(res,404,{error:'Receipt file missing'});
+    res.setHeader('cache-control','private, no-store');
+    return send(res,200,{name:found.name||found.file,mime:attMime(found),data:fs.readFileSync(fp).toString('base64')});
+   }
   }
   if(req.method==='GET'&&url.pathname==='/api/audit'){
    const entryId=url.searchParams.get('entryId')||'';
