@@ -65,8 +65,11 @@ CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,entry_id T
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS api_tokens(id TEXT PRIMARY KEY,user_key TEXT NOT NULL,owner_name TEXT NOT NULL,label TEXT NOT NULL DEFAULT '',token_hash TEXT NOT NULL UNIQUE,created_at TEXT NOT NULL,expires_at TEXT,revoked_at TEXT,last_used_at TEXT);
 CREATE TABLE IF NOT EXISTS replica_reports(source TEXT PRIMARY KEY,digest TEXT NOT NULL,audit_count INTEGER NOT NULL,audit_head TEXT NOT NULL DEFAULT '',reported_at TEXT NOT NULL,received_at TEXT NOT NULL,remote_addr TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS entry_links(id TEXT PRIMARY KEY,entry_id TEXT NOT NULL REFERENCES entries(id),linked_entry_id TEXT NOT NULL REFERENCES entries(id),created_at TEXT NOT NULL,created_by TEXT NOT NULL,UNIQUE(entry_id,linked_entry_id));
 CREATE INDEX IF NOT EXISTS entries_date_idx ON entries(date);
-CREATE INDEX IF NOT EXISTS api_tokens_user_idx ON api_tokens(user_key);`);
+CREATE INDEX IF NOT EXISTS api_tokens_user_idx ON api_tokens(user_key);
+CREATE INDEX IF NOT EXISTS entry_links_entry_idx ON entry_links(entry_id);
+CREATE INDEX IF NOT EXISTS entry_links_linked_idx ON entry_links(linked_entry_id);`);
 ensureColumn('attachments', 'sha256', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('attachments', 'size', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('audit', 'prev_hash', 'TEXT');
@@ -194,7 +197,10 @@ function kratosLogoutUrl() { return KRATOS_BROWSER_URL+KRATOS_LOGOUT_PATH+'?retu
 function send(res,status,data) { res.writeHead(status,{'content-type':'application/json; charset=utf-8','x-content-type-options':'nosniff'}); res.end(JSON.stringify(data)); }
 function readBody(req) { return new Promise((resolve,reject)=>{let s='';req.on('data',c=>{s+=c;if(s.length>14e6)reject(Error('Request too large'));});req.on('end',()=>{try{resolve(JSON.parse(s||'{}'));}catch{reject(Error('Invalid JSON'));}});}); }
 function cents(v) { const s=String(v); if(!/^\d{1,10}(\.\d{1,2})?$/.test(s)||Number(s)<=0)throw Error('Invalid amount'); const [a,b='']=s.split('.'); return Number(a)*100+Number((b+'00').slice(0,2)); }
-function entry(id) { const e=db.prepare('SELECT * FROM entries WHERE id=?').get(id); if(!e)return null; return {id:e.id,kind:e.kind,amountCents:e.amount_cents,reason:e.reason,date:e.date,note:e.note,operator:e.operator,deleted:!!e.deleted,createdAt:e.created_at,createdBy:e.created_by,updatedAt:e.updated_at,updatedBy:e.updated_by,deletedAt:e.deleted_at,deletedBy:e.deleted_by,version:e.version,attachments:db.prepare('SELECT id,name,file,mime FROM attachments WHERE entry_id=?').all(id)}; }
+function entryLinks(id) {
+  return db.prepare(`SELECT l.id linkId,l.created_at createdAt,l.created_by createdBy,e.id,e.kind,e.amount_cents,e.reason,e.date,e.deleted FROM entry_links l JOIN entries e ON e.id=(CASE WHEN l.entry_id=? THEN l.linked_entry_id ELSE l.entry_id END) WHERE l.entry_id=? OR l.linked_entry_id=? ORDER BY l.created_at,l.id`).all(id,id,id).map(r=>({id:r.linkId,entryId:r.id,kind:r.kind,amountCents:r.amount_cents,reason:r.reason,date:r.date,deleted:!!r.deleted,createdAt:r.createdAt,createdBy:r.createdBy}));
+}
+function entry(id) { const e=db.prepare('SELECT * FROM entries WHERE id=?').get(id); if(!e)return null; return {id:e.id,kind:e.kind,amountCents:e.amount_cents,reason:e.reason,date:e.date,note:e.note,operator:e.operator,deleted:!!e.deleted,createdAt:e.created_at,createdBy:e.created_by,updatedAt:e.updated_at,updatedBy:e.updated_by,deletedAt:e.deleted_at,deletedBy:e.deleted_by,version:e.version,attachments:db.prepare('SELECT id,name,file,mime FROM attachments WHERE entry_id=?').all(id),links:entryLinks(id)}; }
 function attMime(a) { if(a.mime&&a.mime!=='application/octet-stream')return a.mime; const ext=(String(a.file).split('.').pop()||'').toLowerCase(); return {pdf:'application/pdf',png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp'}[ext]||'application/octet-stream'; }
 function snap(e) { return JSON.stringify(e); }
 function getSetting(k,d) { const r=db.prepare('SELECT value FROM settings WHERE key=?').get(k); return r?r.value:d; }
@@ -211,7 +217,7 @@ function apiToken(t) {
   return row;
 }
 function aiEntry(e) {
-  return {id:e.id,kind:e.kind,amountCents:e.amountCents,amountYuan:e.amountCents/100,reason:e.reason,date:e.date,note:e.note,operator:e.operator,createdAt:e.createdAt,createdBy:e.createdBy,updatedAt:e.updatedAt,updatedBy:e.updatedBy,version:e.version,attachments:e.attachments.map(a=>({id:a.id,name:a.name,mime:attMime(a),downloadPath:`/api/ai/entries/${e.id}/receipt/${a.id}`}))};
+  return {id:e.id,kind:e.kind,amountCents:e.amountCents,amountYuan:e.amountCents/100,reason:e.reason,date:e.date,note:e.note,operator:e.operator,createdAt:e.createdAt,createdBy:e.createdBy,updatedAt:e.updatedAt,updatedBy:e.updatedBy,version:e.version,attachments:e.attachments.map(a=>({id:a.id,name:a.name,mime:attMime(a),downloadPath:`/api/ai/entries/${e.id}/receipt/${a.id}`})),links:(e.links||[]).map(l=>({id:l.id,entryId:l.entryId,kind:l.kind,amountCents:l.amountCents,amountYuan:l.amountCents/100,reason:l.reason,date:l.date,deleted:l.deleted}))};
 }
 function aiHistory(entryId) {
   return db.prepare('SELECT action,by_user by,at,before_state,after_state FROM audit WHERE entry_id=? ORDER BY id').all(entryId).map(a=>({action:a.action,by:a.by,at:a.at,before:a.before_state?JSON.parse(a.before_state):null,after:a.after_state?JSON.parse(a.after_state):null}));
@@ -234,7 +240,7 @@ function aiDocs(base) {
     {method:'GET',path:'/api/ai/entries/{entryId}/receipt/{attachmentId}',description:'下载凭据原始文件（按原 MIME 返回图片或 PDF 二进制，响应头 Content-Disposition 含文件名）'},
     {method:'GET',path:'/api/ai/audit',query:{entryId:'可选，只看某条账单',limit:'可选，默认 100，最大 500',offset:'可选，偏移量，默认 0'},description:'操作记录（新增/修改/删除，含前后快照）'}
   ];
-  const entryFields={id:'账单编号',kind:'income=收入，expense=支出',amountCents:'金额（分）',amountYuan:'金额（元）',date:'日期 YYYY-MM-DD',reason:'事由',operator:'经办人（支出必填）',note:'备注',createdAt:'创建时间',createdBy:'登记人',updatedAt:'最近修改时间',updatedBy:'最近修改人',version:'版本号',attachments:'凭据列表 [{id,name,mime,downloadPath}]'};
+  const entryFields={id:'账单编号',kind:'income=收入，expense=支出',amountCents:'金额（分）',amountYuan:'金额（元）',date:'日期 YYYY-MM-DD',reason:'事由',operator:'经办人（支出必填）',note:'备注',createdAt:'创建时间',createdBy:'登记人',updatedAt:'最近修改时间',updatedBy:'最近修改人',version:'版本号',attachments:'凭据列表 [{id,name,mime,downloadPath}]',links:'关联记录列表 [{id,entryId,kind,amountCents,amountYuan,reason,date,deleted}]，例如支出与对应退款收入的关联'};
   const examples={curl:[
     `curl -H "Authorization: Bearer <token>" "${base}/api/ai/ledger?from=2026-01-01&to=2026-12-31"`,
     `curl -H "Authorization: Bearer <token>" "${base}/api/ai/entries/<id>"`,
@@ -413,7 +419,12 @@ function computeDigest(conn = db) {
   const entries = conn.prepare('SELECT id,kind,amount_cents,reason,date,note,operator,deleted,created_at,created_by,updated_at,updated_by,deleted_at,deleted_by,version FROM entries ORDER BY id').all();
   const attachments = conn.prepare('SELECT id,entry_id,name,file,mime,sha256,size FROM attachments ORDER BY id').all();
   const audit = conn.prepare('SELECT id,entry_id,action,by_user,at,before_state,after_state,prev_hash,hash FROM audit ORDER BY id').all();
-  return crypto.createHash('sha256').update(JSON.stringify({ entries, attachments, audit })).digest('hex');
+  // 兼容旧快照：旧数据库没有 entry_links 表且无关联数据时，保持原有摘要计算方式。
+  let links = [];
+  try { links = conn.prepare('SELECT id,entry_id,linked_entry_id,created_at,created_by FROM entry_links ORDER BY id').all(); } catch {}
+  const data = { entries, attachments, audit };
+  if (links.length) data.links = links;
+  return crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex');
 }
 function localManifest(conn = db) {
   const chain = verifyAuditChain(conn);
@@ -862,6 +873,55 @@ const server=http.createServer(async(req,res)=>{
    const uploads=(b.attachments||[]).slice(0,5).map(parseAttachment).filter(Boolean);
    const id=createEntryRecord({kind:b.kind,amountCents:cents(b.amount),reason:b.reason,date:b.date,note:b.note,operator:b.operator,createdBy:user.name},uploads,{allowDuplicate:b.allowDuplicate===true});
    return send(res,200,entry(id));
+  }
+  // 关联记录搜索：供管理员在关联弹窗中查找可关联的其他账单。
+  if(req.method==='GET'&&url.pathname==='/api/entries/search'){
+   if(user.role!=='admin')return send(res,403,{error:'Admin required'});
+   const q=(url.searchParams.get('q')||'').trim(),exclude=url.searchParams.get('excludeId')||'';
+   const params=[];let where='deleted=0';
+   if(exclude){where+=' AND id<>? AND id NOT IN (SELECT linked_entry_id FROM entry_links WHERE entry_id=? UNION SELECT entry_id FROM entry_links WHERE linked_entry_id=?)';params.push(exclude,exclude,exclude);}
+   if(q){const like='%'+q.replace(/[\\%_]/g,m=>'\\'+m)+'%';where+=" AND (reason LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\' OR operator LIKE ? ESCAPE '\\' OR date LIKE ? ESCAPE '\\')";params.push(like,like,like,like);}
+   const rows=db.prepare(`SELECT id,kind,amount_cents,reason,date,operator,note FROM entries WHERE ${where} ORDER BY date DESC,created_at DESC LIMIT 20`).all(...params).map(r=>({id:r.id,kind:r.kind,amountCents:r.amount_cents,reason:r.reason,date:r.date,operator:r.operator,note:r.note}));
+   return send(res,200,{rows});
+  }
+  // 收支记录关联（双向，如支出与对应退款收入）：关联变动会写入双方的操作记录。
+  const linkMatch=url.pathname.match(/^\/api\/entries\/([\w-]+)\/links(?:\/([\w-]+))?$/);
+  if(linkMatch&&req.method==='POST'&&!linkMatch[2]){
+   if(user.role!=='admin')return send(res,403,{error:'Admin required'});
+   const a=entry(linkMatch[1]);if(!a||a.deleted)return send(res,404,{error:'Entry not found'});
+   const b=await readBody(req),otherId=String(b.entryId||b.linkedEntryId||'');
+   if(!otherId)throw Error('Entry required');
+   if(otherId===a.id)throw Error('不能关联记录本身');
+   const o=entry(otherId);if(!o||o.deleted)return send(res,404,{error:'Linked entry not found'});
+   const [x,y]=a.id<o.id?[a.id,o.id]:[o.id,a.id];
+   if(db.prepare('SELECT id FROM entry_links WHERE entry_id=? AND linked_entry_id=?').get(x,y)){const e=Error('这两条记录已经关联');e.status=409;throw e;}
+   const id=crypto.randomUUID(),at=new Date().toISOString();
+   transaction(()=>{
+    const beforeA=snap(entry(a.id)),beforeB=snap(entry(o.id));
+    db.prepare('INSERT INTO entry_links(id,entry_id,linked_entry_id,created_at,created_by) VALUES(?,?,?,?,?)').run(id,x,y,at,user.name);
+    db.prepare('UPDATE entries SET updated_at=?,updated_by=?,version=version+1 WHERE id IN (?,?)').run(at,user.name,a.id,o.id);
+    appendAudit(a.id,'update',user.name,at,beforeA,snap(entry(a.id)));
+    appendAudit(o.id,'update',user.name,at,beforeB,snap(entry(o.id)));
+   });
+   scheduleSnapshotPush();
+   return send(res,200,entry(a.id));
+  }
+  if(linkMatch&&req.method==='DELETE'&&linkMatch[2]){
+   if(user.role!=='admin')return send(res,403,{error:'Admin required'});
+   const a=entry(linkMatch[1]);if(!a)return send(res,404,{error:'Entry not found'});
+   const link=db.prepare('SELECT * FROM entry_links WHERE id=? AND (entry_id=? OR linked_entry_id=?)').get(linkMatch[2],a.id,a.id);
+   if(!link)return send(res,404,{error:'Link not found'});
+   const otherId=link.entry_id===a.id?link.linked_entry_id:link.entry_id,o=entry(otherId);
+   const at=new Date().toISOString();
+   transaction(()=>{
+    const beforeA=snap(entry(a.id)),beforeB=o?snap(entry(o.id)):null;
+    db.prepare('DELETE FROM entry_links WHERE id=?').run(link.id);
+    db.prepare('UPDATE entries SET updated_at=?,updated_by=?,version=version+1 WHERE id IN (?,?)').run(at,user.name,a.id,otherId);
+    appendAudit(a.id,'update',user.name,at,beforeA,snap(entry(a.id)));
+    if(o)appendAudit(o.id,'update',user.name,at,beforeB,snap(entry(o.id)));
+   });
+   scheduleSnapshotPush();
+   return send(res,200,{});
   }
   const m=url.pathname.match(/^\/api\/entries\/([\w-]+)(?:\/receipt\/([\w-]+))?$/);
   if(m&&req.method==='GET'){
