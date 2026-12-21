@@ -202,8 +202,8 @@ const WORKBOOK_RELS = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`;
 
 function ledgerSheetXml(entries) {
-  const head = ['日期', '类型', '金额（元）', '事由', '经办人', '备注', '登记人', '凭据（ZIP 内附件路径）', '记录编号', '关联记录'];
-  const widths = [12, 8, 12, 30, 14, 32, 16, 52, 38, 44];
+  const head = ['日期', '类型', '金额（元）', '事由', '经办人', '备注', '登记人', '凭据（ZIP 内附件路径）', '记录编号', '标签', '关联记录'];
+  const widths = [12, 8, 12, 30, 14, 32, 16, 52, 38, 22, 44];
   const rows = [`<row r="1">${head.map((h, i) => cellText(colName(i) + '1', h, 1)).join('')}</row>`];
   entries.forEach((e, idx) => {
     const r = idx + 2;
@@ -218,13 +218,14 @@ function ledgerSheetXml(entries) {
       cellText(`G${r}`, e.createdBy),
       cellText(`H${r}`, e.attachments.map(a => attachmentPath(e, a)).join('\n'), 3),
       cellText(`I${r}`, e.id),
-      cellText(`J${r}`, links, 3),
+      cellText(`J${r}`, (e.tags || []).join('\n'), 3),
+      cellText(`K${r}`, links, 3),
     ].join('')}</row>`);
   });
   const last = Math.max(1, entries.length + 1);
   const cols = widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('');
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:J${last}"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${cols}</cols><sheetData>${rows.join('')}</sheetData><autoFilter ref="A1:J${last}"/><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>`;
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:K${last}"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${cols}</cols><sheetData>${rows.join('')}</sheetData><autoFilter ref="A1:K${last}"/><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>`;
 }
 
 function summarySheetXml(s) {
