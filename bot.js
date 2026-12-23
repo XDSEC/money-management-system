@@ -8,7 +8,6 @@ const fs = require('node:fs');
 //   BOT_TOKEN   与 OneBot 的 access_token 一致
 //   BOT_ENABLE  设为 0 可关闭
 
-const MAX_FILES = 5;
 const MAX_BYTES = 4e6;
 const SESSION_TTL = 15 * 60 * 1000;
 const END_WORDS = ['完成', '结束', '好了', 'ok', 'done', 'finish'];
@@ -250,7 +249,7 @@ module.exports = function startBot(services) {
     const s = { owner: qq, data: cmd.data, uploads: [], timer: null, isGroup, groupId: ev.group_id, userId: ev.user_id };
     s.timer = setTimeout(() => finishSession(key, s, null), SESSION_TTL);
     sessions.set(key, s);
-    await reply(ev, '请发送凭据（图片或 PDF，最多 5 份），发送「完成」结束，发送「取消」放弃。');
+    await reply(ev, '请发送凭据（图片或 PDF），发送「完成」结束，发送「取消」放弃。');
   }
 
   function fmt(d) {
@@ -266,7 +265,6 @@ module.exports = function startBot(services) {
   async function addFiles(session, ev, files) {
     let added = 0; const errors = [];
     for (const f of files) {
-      if (session.uploads.length >= MAX_FILES) { errors.push('最多 5 份凭据'); break; }
       try { session.uploads.push(await download(f)); added++; }
       catch (e) { errors.push(e.message); }
     }

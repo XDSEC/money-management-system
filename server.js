@@ -37,6 +37,7 @@ const GEETEST_CAPTCHA_KEY = process.env.GEETEST_CAPTCHA_KEY || '';
 const GEETEST_ENABLED = !!(GEETEST_CAPTCHA_ID && GEETEST_CAPTCHA_KEY);
 const LOGIN_CAPTCHA_TTL_MS = Math.max(60000, Number(process.env.LOGIN_CAPTCHA_TTL_MS) || 30 * 60 * 1000);
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 const { DatabaseSync } = require('node:sqlite');
 const startBot = require('./bot');
 const { attachmentPath, buildLedgerXlsx, streamZip, zipBuffer, readZip } = require('./export');
@@ -196,8 +197,36 @@ async function kratosAutoLogin(req,res) {
 }
 // v0.5.x 的登出不读 return_to，落点由 kratos.yml 的 logout.after.default_browser_return_url 决定。
 function kratosLogoutUrl() { return KRATOS_BROWSER_URL+KRATOS_LOGOUT_PATH+'?return_to='+encodeURIComponent(PUBLIC_URL+'/'); }
-function send(res,status,data) { res.writeHead(status,{'content-type':'application/json; charset=utf-8','x-content-type-options':'nosniff'}); res.end(JSON.stringify(data)); }
-function readBody(req) { return new Promise((resolve,reject)=>{let s='';req.on('data',c=>{s+=c;if(s.length>14e6)reject(Error('Request too large'));});req.on('end',()=>{try{resolve(JSON.parse(s||'{}'));}catch{reject(Error('Invalid JSON'));}});}); }
+function acceptsGzip(req) { return /\bgzip\b/i.test(String((req && req.headers && req.headers['accept-encoding']) || '')); }
+function send(res,status,data) {
+  const buf=Buffer.from(JSON.stringify(data)),headers={'content-type':'application/json; charset=utf-8','x-content-type-options':'nosniff','vary':'Accept-Encoding'};
+  if(buf.length>=1024&&acceptsGzip(res._ledgerReq)){const gz=zlib.gzipSync(buf);headers['content-encoding']='gzip';headers['content-length']=gz.length;res.writeHead(status,headers);return res.end(gz);}
+  headers['content-length']=buf.length;
+  res.writeHead(status,headers);res.end(buf);
+}
+// 静态文本资源：带 ETag/304 与内存缓存的 gzip 压缩；图片/PDF 凭据不走 gzip。
+const staticCache=new Map();
+function serveStatic(req,res,file,type,cacheControl){
+  let st;try{st=fs.statSync(file)}catch{return send(res,404,{error:'Not found'});}
+  const etag=`"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`,base={'content-type':type,'cache-control':cacheControl,'etag':etag,'vary':'Accept-Encoding','x-content-type-options':'nosniff'};
+  if(req.headers['if-none-match']===etag){res.writeHead(304,base);return res.end();}
+  let entry=staticCache.get(file);
+  if(!entry||entry.etag!==etag){entry={etag,buf:fs.readFileSync(file),gz:null};staticCache.set(file,entry);}
+  let body=entry.buf;const headers={...base,'content-length':body.length};
+  if(acceptsGzip(req)){if(!entry.gz)entry.gz=zlib.gzipSync(entry.buf);body=entry.gz;headers['content-encoding']='gzip';headers['content-length']=body.length;}
+  res.writeHead(200,headers);res.end(body);
+}
+// 凭据文件流式返回：内容不可变（文件名为随机 UUID），按内容 ETag 走浏览器强缓存。
+function streamReceipt(req,res,file,att,opts={}){
+  let st;try{st=fs.statSync(file)}catch{return send(res,404,{error:'Receipt file missing'});}
+  const etag=opts.etag||`"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+  const headers={'content-type':attMime(att),'cache-control':opts.cacheControl||'private, max-age=31536000, immutable','etag':etag,'x-content-type-options':'nosniff'};
+  if(req.headers['if-none-match']===etag){res.writeHead(304,headers);return res.end();}
+  headers['content-length']=st.size;
+  res.writeHead(200,headers);
+  fs.createReadStream(file).pipe(res);
+}
+function readBody(req) { return new Promise((resolve,reject)=>{let s='';req.on('data',c=>{s+=c;if(s.length>100e6)reject(Error('Request too large'));});req.on('end',()=>{try{resolve(JSON.parse(s||'{}'));}catch{reject(Error('Invalid JSON'));}});}); }
 function cents(v) { const s=String(v); if(!/^\d{1,10}(\.\d{1,2})?$/.test(s)||Number(s)<=0)throw Error('Invalid amount'); const [a,b='']=s.split('.'); return Number(a)*100+Number((b+'00').slice(0,2)); }
 function entryLinks(id) {
   return db.prepare(`SELECT l.id linkId,l.created_at createdAt,l.created_by createdBy,e.id,e.kind,e.amount_cents,e.reason,e.date,e.deleted FROM entry_links l JOIN entries e ON e.id=(CASE WHEN l.entry_id=? THEN l.linked_entry_id ELSE l.entry_id END) WHERE l.entry_id=? OR l.linked_entry_id=? ORDER BY l.created_at,l.id`).all(id,id,id).map(r=>({id:r.linkId,entryId:r.id,kind:r.kind,amountCents:r.amount_cents,reason:r.reason,date:r.date,deleted:!!r.deleted,createdAt:r.createdAt,createdBy:r.createdBy}));
@@ -361,7 +390,7 @@ function backfillAttachmentHashes() {
 }
 // ---- 凭据查重 ----
 function prepareUploads(uploads) {
-  return (uploads || []).slice(0, 5).map(u => {
+  return (uploads || []).map(u => {
     const ext = u.mime.split('/')[1].replace('jpeg', 'jpg'), f = crypto.randomUUID() + '.' + ext;
     return { name: String(u.name || f).slice(0, 120), file: f, mime: u.mime, buf: u.buf, sha256: hashBuf(u.buf), size: u.buf.length };
   });
@@ -650,6 +679,7 @@ function startReplicaBackground() {
 }
 
 const server=http.createServer(async(req,res)=>{
+ res._ledgerReq=req;
  try {
   const url=new URL(req.url,'http://localhost'),sid=cookie(req);
   // AI 查账接口：只读，使用 Bearer Token 鉴权（不走网页会话），支持跨域调用。
@@ -733,12 +763,12 @@ const server=http.createServer(async(req,res)=>{
   if(!user&&sid)sessions.delete(sid);
   // 已登录 Kratos 的成员访问首页或 /api/me 时自动建立本地会话（其余请求不触发 whoami）。
   if(!user&&req.method==='GET'&&KRATOS_ENABLED&&(url.pathname==='/'||url.pathname==='/api/me'))user=await kratosAutoLogin(req,res);
-  if(req.method==='GET'&&url.pathname==='/'){res.writeHead(200,{'content-type':'text/html; charset=utf-8'});return res.end(fs.readFileSync(path.join(BASE,'index.html')));}
-  if(req.method==='GET'&&url.pathname==='/app.js'){res.writeHead(200,{'content-type':'text/javascript; charset=utf-8','cache-control':'no-cache'});return fs.createReadStream(path.join(BASE,'app.js')).pipe(res);}
+  if(req.method==='GET'&&url.pathname==='/')return serveStatic(req,res,path.join(BASE,'index.html'),'text/html; charset=utf-8','no-cache');
+  if(req.method==='GET'&&url.pathname==='/app.js')return serveStatic(req,res,path.join(BASE,'app.js'),'text/javascript; charset=utf-8','no-cache');
   if(req.method==='GET'&&['/vendor/pdf.mjs','/vendor/pdf.worker.mjs'].includes(url.pathname)){
    const file=vendorFile(path.join('build',url.pathname.endsWith('worker.mjs')?'pdf.worker.mjs':'pdf.mjs'));
    if(!file)return send(res,503,{error:'PDF viewer dependency missing; place vendor/ or node_modules/pdfjs-dist next to the binary'});
-   res.writeHead(200,{'content-type':'text/javascript; charset=utf-8','cache-control':'public, max-age=3600'});return fs.createReadStream(file).pipe(res);
+   return serveStatic(req,res,file,'text/javascript; charset=utf-8','public, max-age=3600');
   }
   if(req.method==='GET'&&/^\/vendor\/(standard_fonts|cmaps)\/[\w.-]+$/.test(url.pathname)){
    const [,dir,name]=url.pathname.match(/^\/vendor\/(standard_fonts|cmaps)\/([\w.-]+)$/);
@@ -897,7 +927,7 @@ const server=http.createServer(async(req,res)=>{
   if(req.method==='POST'&&url.pathname==='/api/entries'){
    if(user.role!=='admin')return send(res,403,{error:'Admin required'});const b=await readBody(req);
    if(!['income','expense'].includes(b.kind)||!b.reason||!/^\d{4}-\d{2}-\d{2}$/.test(b.date))throw Error('Complete entry fields');if(b.kind==='expense'&&!String(b.operator||'').trim())throw Error('Expense operator required');
-   const uploads=(b.attachments||[]).slice(0,5).map(parseAttachment).filter(Boolean);
+   const uploads=(Array.isArray(b.attachments)?b.attachments:[]).map(parseAttachment).filter(Boolean);
    const id=createEntryRecord({kind:b.kind,amountCents:cents(b.amount),reason:b.reason,date:b.date,note:b.note,operator:b.operator,tags:b.tags,createdBy:user.name},uploads,{allowDuplicate:b.allowDuplicate===true});
    return send(res,200,entry(id));
   }
@@ -950,10 +980,17 @@ const server=http.createServer(async(req,res)=>{
    scheduleSnapshotPush();
    return send(res,200,{});
   }
+  const receiptFileMatch=url.pathname.match(/^\/api\/entries\/([\w-]+)\/receipt\/([\w-]+)\/file$/);
+  if(receiptFileMatch&&req.method==='GET'){
+   const e=entry(receiptFileMatch[1]);if(!e||e.deleted)return send(res,404,{error:'Entry not found'});
+   const a=e.attachments.find(x=>x.id===receiptFileMatch[2]);if(!a)return send(res,404,{error:'Receipt not found'});
+   const row=db.prepare('SELECT sha256 FROM attachments WHERE id=? AND entry_id=?').get(a.id,e.id),etag=row&&row.sha256?`"${row.sha256}"`:'';
+   return streamReceipt(req,res,path.join(FILES,a.file),a,{etag:etag||undefined});
+  }
   const m=url.pathname.match(/^\/api\/entries\/([\w-]+)(?:\/receipt\/([\w-]+))?$/);
   if(m&&req.method==='GET'){
    const e=entry(m[1]);if(!e||e.deleted)return send(res,404,{error:'Entry not found'});
-   if(m[2]){const a=e.attachments.find(x=>x.id===m[2]);if(!a)return send(res,404,{error:'Receipt not found'});const file=path.join(FILES,a.file);if(!fs.existsSync(file))return send(res,404,{error:'Receipt file missing'});res.setHeader('cache-control','private, no-store');return send(res,200,{name:a.name,mime:attMime(a),data:fs.readFileSync(file).toString('base64')});}
+   if(m[2]){const a=e.attachments.find(x=>x.id===m[2]);if(!a)return send(res,404,{error:'Receipt not found'});const file=path.join(FILES,a.file);if(!fs.existsSync(file))return send(res,404,{error:'Receipt file missing'});if(url.searchParams.get('meta')==='1'){res.setHeader('cache-control','private, no-cache');return send(res,200,{name:a.name,mime:attMime(a),file:`/api/entries/${e.id}/receipt/${a.id}/file`});}res.setHeader('cache-control','private, no-store');return send(res,200,{name:a.name,mime:attMime(a),data:fs.readFileSync(file).toString('base64')});}
    const history=db.prepare('SELECT id,action,by_user by,at,before_state,after_state FROM audit WHERE entry_id=? ORDER BY id').all(e.id).map(a=>({id:a.id,action:a.action,by:a.by,at:a.at,before:a.before_state?JSON.parse(a.before_state):null,after:a.after_state?JSON.parse(a.after_state):null}));return send(res,200,{...e,history});
   }
   if(m&&req.method==='PATCH'){
@@ -983,8 +1020,7 @@ const server=http.createServer(async(req,res)=>{
    if(!['income','expense'].includes(n.kind)||!n.reason||!/^\d{4}-\d{2}-\d{2}$/.test(n.date)||n.kind==='expense'&&!String(n.operator||'').trim())throw Error('Check type, date, reason and operator');
    const oldIds=new Set(old.attachments.map(a=>a.id));
    const removeIds=[...new Set((Array.isArray(b.removeAttachmentIds)?b.removeAttachmentIds:[]).map(String))].filter(id=>oldIds.has(id));
-   const uploads=(Array.isArray(b.attachments)?b.attachments:[]).slice(0,5).map(parseAttachment).filter(Boolean);
-   if(old.attachments.length-removeIds.length+uploads.length>5)throw Error('每个收支记录最多保留 5 份凭据');
+   const uploads=(Array.isArray(b.attachments)?b.attachments:[]).map(parseAttachment).filter(Boolean);
    const files=prepareUploads(uploads);
    if(!b.allowDuplicate){const conflicts=duplicateConflicts(files,new Set(removeIds));if(conflicts.length)throw duplicateError(conflicts);}
    const tags=b.tags===undefined?old.tags:normalizeTags(b.tags);
@@ -1026,7 +1062,7 @@ const server=http.createServer(async(req,res)=>{
   }
   // 查看审计记录中保存的历史凭据原始文件（含已从账单中删除的凭据）。
   {
-   const auditAttMatch=url.pathname.match(/^\/api\/audit\/(\d+)\/attachment\/([\w-]+)$/);
+   const auditAttMatch=url.pathname.match(/^\/api\/audit\/(\d+)\/attachment\/([\w-]+)(\/file)?$/);
    if(auditAttMatch&&req.method==='GET'){
     const row=db.prepare('SELECT id,before_state,after_state FROM audit WHERE id=?').get(Number(auditAttMatch[1]));
     if(!row)return send(res,404,{error:'Audit record not found'});
@@ -1041,6 +1077,8 @@ const server=http.createServer(async(req,res)=>{
     if(!found||!found.file||path.basename(String(found.file))!==String(found.file))return send(res,404,{error:'Receipt not found'});
     const fp=path.join(FILES,String(found.file));
     if(!fs.existsSync(fp))return send(res,404,{error:'Receipt file missing'});
+    if(auditAttMatch[3])return streamReceipt(req,res,fp,found);
+    if(url.searchParams.get('meta')==='1'){res.setHeader('cache-control','private, no-cache');return send(res,200,{name:found.name||found.file,mime:attMime(found),file:`/api/audit/${row.id}/attachment/${found.id||auditAttMatch[2]}/file${state?'?state='+state:''}`});}
     res.setHeader('cache-control','private, no-store');
     return send(res,200,{name:found.name||found.file,mime:attMime(found),data:fs.readFileSync(fp).toString('base64')});
    }
