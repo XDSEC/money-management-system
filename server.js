@@ -195,6 +195,12 @@ async function kratosAutoLogin(req,res) {
   issueSession(res,{kratos:r.who});
   return {id:null,name:r.who.name,role:kratosIsAdmin(r.who)?'admin':'viewer',via:'kratos',key:'k:'+r.who.id,kratosIdentity:{id:r.who.id,identifiers:r.who.identifiers||[]}};
 }
+// 返回给前端当前登录用户的信息（不含凭据）。
+function publicUser(user) {
+  const out={role:user.role,name:user.name,via:user.via||'local'};
+  if(user.via==='kratos'&&user.kratosIdentity)out.kratosIdentity=user.kratosIdentity;
+  return out;
+}
 // v0.5.x 的登出不读 return_to，落点由 kratos.yml 的 logout.after.default_browser_return_url 决定。
 function kratosLogoutUrl() { return KRATOS_BROWSER_URL+KRATOS_LOGOUT_PATH+'?return_to='+encodeURIComponent(PUBLIC_URL+'/'); }
 function acceptsGzip(req) { return /\bgzip\b/i.test(String((req && req.headers && req.headers['accept-encoding']) || '')); }
@@ -205,16 +211,31 @@ function send(res,status,data) {
   res.writeHead(status,headers);res.end(buf);
 }
 // 静态文本资源：带 ETag/304 与内存缓存的 gzip 压缩；图片/PDF 凭据不走 gzip。
-const staticCache=new Map();
-function serveStatic(req,res,file,type,cacheControl){
-  let st;try{st=fs.statSync(file)}catch{return send(res,404,{error:'Not found'});}
-  const etag=`"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`,base={'content-type':type,'cache-control':cacheControl,'etag':etag,'vary':'Accept-Encoding','x-content-type-options':'nosniff'};
-  if(req.headers['if-none-match']===etag){res.writeHead(304,base);return res.end();}
-  let entry=staticCache.get(file);
-  if(!entry||entry.etag!==etag){entry={etag,buf:fs.readFileSync(file),gz:null};staticCache.set(file,entry);}
+const staticCache=new Map(),fileTag=st=>`"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+function sendCached(req,res,entry,base){
   let body=entry.buf;const headers={...base,'content-length':body.length};
   if(acceptsGzip(req)){if(!entry.gz)entry.gz=zlib.gzipSync(entry.buf);body=entry.gz;headers['content-encoding']='gzip';headers['content-length']=body.length;}
   res.writeHead(200,headers);res.end(body);
+}
+function serveStatic(req,res,file,type,cacheControl){
+  let st;try{st=fs.statSync(file)}catch{return send(res,404,{error:'Not found'});}
+  const etag=fileTag(st),base={'content-type':type,'cache-control':cacheControl,'etag':etag,'vary':'Accept-Encoding','x-content-type-options':'nosniff'};
+  if(req.headers['if-none-match']===etag){res.writeHead(304,base);return res.end();}
+  let entry=staticCache.get(file);
+  if(!entry||entry.etag!==etag){entry={etag,buf:fs.readFileSync(file),gz:null};staticCache.set(file,entry);}
+  sendCached(req,res,entry,base);
+}
+// 首页：把 app.js 的文件标识作为版本号写进 <script src>，让 app.js 可以按版本长期强缓存（immutable）。
+// 首页自身仍是 no-cache，ETag 同时包含 app.js 的版本，所以更新 app.js 后浏览器拿到新首页就会请求新的地址。
+function serveIndex(req,res){
+  const file=path.join(BASE,'index.html');let st,js;
+  try{st=fs.statSync(file);js=fs.statSync(path.join(BASE,'app.js'));}catch{return send(res,404,{error:'Not found'});}
+  const ver=fileTag(js).slice(1,-1),etag=fileTag(st).slice(1,-1)+'-'+ver;
+  const base={'content-type':'text/html; charset=utf-8','cache-control':'no-cache','etag':'"'+etag+'"','vary':'Accept-Encoding','x-content-type-options':'nosniff'};
+  if(req.headers['if-none-match']===base.etag){res.writeHead(304,base);return res.end();}
+  let entry=staticCache.get(file);
+  if(!entry||entry.etag!==etag){entry={etag,buf:Buffer.from(fs.readFileSync(file,'utf8').replace('/app.js"','/app.js?v='+ver+'"')),gz:null};staticCache.set(file,entry);}
+  sendCached(req,res,entry,base);
 }
 // 凭据文件流式返回：内容不可变（文件名为随机 UUID），按内容 ETag 走浏览器强缓存。
 function streamReceipt(req,res,file,att,opts={}){
@@ -246,6 +267,22 @@ function normalizeTags(input) {
 }
 function entryTags(id) { return db.prepare('SELECT tag FROM entry_tags WHERE entry_id=? ORDER BY tag').all(id).map(r=>r.tag); }
 function entry(id) { const e=db.prepare('SELECT * FROM entries WHERE id=?').get(id); if(!e)return null; return {id:e.id,kind:e.kind,amountCents:e.amount_cents,reason:e.reason,date:e.date,note:e.note,operator:e.operator,deleted:!!e.deleted,createdAt:e.created_at,createdBy:e.created_by,updatedAt:e.updated_at,updatedBy:e.updated_by,deletedAt:e.deleted_at,deletedBy:e.deleted_by,version:e.version,attachments:db.prepare('SELECT id,name,file,mime FROM attachments WHERE entry_id=?').all(id),links:entryLinks(id),tags:entryTags(id)}; }
+// 批量读取账单（列表、导出用）：每 400 条一批、每批 4 条查询，代替逐条各查 4 次；字段与 entry() 一致，顺序与 ids 相同。
+function entryList(ids) {
+  const out = [];
+  for (let i = 0; i < ids.length; i += 400) {
+    const part = ids.slice(i, i + 400), ph = part.map(() => '?').join(','), found = new Map();
+    for (const e of db.prepare(`SELECT * FROM entries WHERE id IN (${ph})`).all(...part)) found.set(e.id, {id:e.id,kind:e.kind,amountCents:e.amount_cents,reason:e.reason,date:e.date,note:e.note,operator:e.operator,deleted:!!e.deleted,createdAt:e.created_at,createdBy:e.created_by,updatedAt:e.updated_at,updatedBy:e.updated_by,deletedAt:e.deleted_at,deletedBy:e.deleted_by,version:e.version,attachments:[],links:[],tags:[]});
+    for (const a of db.prepare(`SELECT entry_id,id,name,file,mime FROM attachments WHERE entry_id IN (${ph}) ORDER BY rowid`).all(...part)) { const e = found.get(a.entry_id); if (e) e.attachments.push({id:a.id,name:a.name,file:a.file,mime:a.mime}); }
+    // 关联记录：链接两端任一端在本批中就各取一行（owner 为本批中的账单，e 为对端）。
+    for (const r of db.prepare(`SELECT l.id linkId,l.created_at createdAt,l.created_by createdBy,l.entry_id owner,e.id,e.kind,e.amount_cents,e.reason,e.date,e.deleted FROM entry_links l JOIN entries e ON e.id=l.linked_entry_id WHERE l.entry_id IN (${ph}) UNION ALL SELECT l.id,l.created_at,l.created_by,l.linked_entry_id,e.id,e.kind,e.amount_cents,e.reason,e.date,e.deleted FROM entry_links l JOIN entries e ON e.id=l.entry_id WHERE l.linked_entry_id IN (${ph}) ORDER BY createdAt,linkId`).all(...part, ...part)) {
+      const e = found.get(r.owner); if (e) e.links.push({id:r.linkId,entryId:r.id,kind:r.kind,amountCents:r.amountCents,reason:r.reason,date:r.date,deleted:!!r.deleted,createdAt:r.createdAt,createdBy:r.createdBy});
+    }
+    for (const t of db.prepare(`SELECT entry_id,tag FROM entry_tags WHERE entry_id IN (${ph}) ORDER BY entry_id,tag`).all(...part)) { const e = found.get(t.entry_id); if (e) e.tags.push(t.tag); }
+    for (const id of part) { const e = found.get(id); if (e) out.push(e); }
+  }
+  return out;
+}
 function attMime(a) { if(a.mime&&a.mime!=='application/octet-stream')return a.mime; const ext=(String(a.file).split('.').pop()||'').toLowerCase(); return {pdf:'application/pdf',png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp'}[ext]||'application/octet-stream'; }
 function snap(e) { return JSON.stringify(e); }
 function getSetting(k,d) { const r=db.prepare('SELECT value FROM settings WHERE key=?').get(k); return r?r.value:d; }
@@ -678,6 +715,49 @@ function startReplicaBackground() {
   }
 }
 
+// ---- 账单查询（列表 / 统计）----
+// 账单筛选条件，/api/ledger、/api/stats、/api/export 共用。alias 为 entries 的表别名；withTag=false 时不按标签筛选。
+function ledgerWhere(q,alias='',withTag=true){
+ const from=q.get('from')||'0000',to=q.get('to')||'9999',operator=(q.get('operator')||'').trim(),tag=(q.get('tag')||'').trim(),c=alias?alias+'.':'';
+ let where=`${c}deleted=0 AND ${c}date>=? AND ${c}date<=?`,args=[from,to];
+ if(operator){where+=` AND ${c}operator=?`;args.push(operator);}
+ if(tag&&withTag){where+=` AND EXISTS (SELECT 1 FROM entry_tags et WHERE et.entry_id=${alias?alias+'.id':'entries.id'} AND et.tag=?)`;args.push(tag);}
+ return {where,args,from,to,operator,tag};
+}
+const sumsSql=c=>`COALESCE(SUM(CASE WHEN ${c}kind='income' THEN ${c}amount_cents ELSE 0 END),0) income,COALESCE(SUM(CASE WHEN ${c}kind='expense' THEN ${c}amount_cents ELSE 0 END),0) expense`;
+// 一页账单与汇总（/api/ledger、/api/bootstrap 共用）：page 从 1 开始，pageSize 默认 20、限制在 1~200；合计始终按整个筛选区间计算。
+function ledgerPage(q){
+ const {where,args}=ledgerWhere(q);
+ const pageSize=Math.min(200,Math.max(1,Number.parseInt(q.get('pageSize'),10)||20));
+ const total=db.prepare('SELECT count(*) n FROM entries WHERE '+where).get(...args).n;
+ const pages=Math.max(1,Math.ceil(total/pageSize));
+ const page=Math.min(pages,Math.max(1,Number.parseInt(q.get('page'),10)||1));
+ const rows=entryList(db.prepare('SELECT id FROM entries WHERE '+where+' ORDER BY date DESC,created_at DESC LIMIT ? OFFSET ?').all(...args,pageSize,(page-1)*pageSize).map(x=>x.id));
+ const p=db.prepare(`SELECT ${sumsSql('')} FROM entries WHERE `+where).get(...args);
+ const balance=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE -amount_cents END),0) n FROM entries WHERE deleted=0").get().n;
+ const operators=db.prepare("SELECT DISTINCT operator FROM entries WHERE deleted=0 AND operator<>'' ORDER BY operator").all().map(r=>r.operator);
+ const tags=db.prepare('SELECT DISTINCT et.tag FROM entry_tags et JOIN entries e ON e.id=et.entry_id WHERE e.deleted=0 ORDER BY et.tag').all().map(r=>r.tag);
+ return {rows,balanceCents:balance,incomeCents:p.income,expenseCents:p.expense,total,page,pageSize,pages,operators,tags};
+}
+// 逐月列出 [a,b]（YYYY-MM，含两端，补齐空月份），最多 240 个月。
+function monthRange(a,b){
+ const out=[];let [y,m]=a.split('-').map(Number);const [y2,m2]=b.split('-').map(Number);
+ for(let i=0;i<240&&(y<y2||y===y2&&m<=m2);i++){out.push(y+'-'+String(m).padStart(2,'0'));if(++m>12){m=1;y++;}}
+ return out;
+}
+// 收支统计（图表用）：不跟随日期与标签筛选，只跟随经办人筛选——图表因此始终是一张稳定的
+// 全期间分布，月份/标签可点击作为下方账单列表的快捷筛选；untagged 为未打标签账单的收支。
+function ledgerStats(q){
+ const pick=r=>({incomeCents:r.income,expenseCents:r.expense,count:r.n});
+ const op=(q.get('operator')||'').trim(),w=op?'AND operator=?':'',we=op?'AND e.operator=?':'',args=op?[op]:[];
+ const byMonth=db.prepare(`SELECT substr(date,1,7) m,${sumsSql('')},count(*) n FROM entries WHERE deleted=0 ${w} GROUP BY m ORDER BY m`).all(...args),data=new Map(byMonth.map(r=>[r.m,r]));
+ const months=(byMonth[0]?monthRange(byMonth[0].m,byMonth[byMonth.length-1].m):[]).map(month=>({month,...pick(data.get(month)||{income:0,expense:0,n:0})}));
+ const tags=db.prepare(`SELECT et.tag,${sumsSql('e.')},count(*) n FROM entry_tags et JOIN entries e ON e.id=et.entry_id WHERE e.deleted=0 ${we} GROUP BY et.tag`).all(...args).map(r=>({tag:r.tag,...pick(r)})).sort((a,b)=>b.incomeCents+b.expenseCents-a.incomeCents-a.expenseCents||a.tag.localeCompare(b.tag,'zh'));
+ const un=db.prepare(`SELECT ${sumsSql('')},count(*) n FROM entries WHERE deleted=0 ${w} AND NOT EXISTS (SELECT 1 FROM entry_tags et WHERE et.entry_id=entries.id)`).get(...args);
+ const sum=k=>months.reduce((s,m)=>s+m[k],0);
+ return {months,tags,untagged:un.n?pick(un):null,totals:{incomeCents:sum('incomeCents'),expenseCents:sum('expenseCents'),count:sum('count')}};
+}
+
 const server=http.createServer(async(req,res)=>{
  res._ledgerReq=req;
  try {
@@ -703,11 +783,9 @@ const server=http.createServer(async(req,res)=>{
    if(url.pathname==='/api/ai/ledger'){
     const from=url.searchParams.get('from')||'',to=url.searchParams.get('to')||'',tag=(url.searchParams.get('tag')||'').trim();
     for(const v of [from,to])if(v&&!/^\d{4}-\d{2}-\d{2}$/.test(v))throw Error('Dates must use YYYY-MM-DD');
-    const f=from||'0000',t=to||'9999';
-    let where='deleted=0 AND date>=? AND date<=?',args=[f,t];
-    if(tag){where+=' AND EXISTS (SELECT 1 FROM entry_tags et WHERE et.entry_id=entries.id AND et.tag=?)';args.push(tag);}
-    const entries=db.prepare('SELECT id FROM entries WHERE '+where+' ORDER BY date ASC,created_at ASC').all(...args).map(x=>aiEntry(entry(x.id)));
-    const p=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE 0 END),0) income,COALESCE(SUM(CASE WHEN kind='expense' THEN amount_cents ELSE 0 END),0) expense FROM entries WHERE "+where).get(...args);
+    const f=ledgerWhere(url.searchParams);
+    const entries=entryList(db.prepare('SELECT id FROM entries WHERE '+f.where+' ORDER BY date ASC,created_at ASC').all(...f.args).map(x=>x.id)).map(aiEntry);
+    const p=db.prepare(`SELECT ${sumsSql('')} FROM entries WHERE `+f.where).get(...f.args);
     const balance=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE -amount_cents END),0) n FROM entries WHERE deleted=0").get().n;
     return send(res,200,{generatedAt:new Date().toISOString(),currency:'CNY',filters:{from:from||null,to:to||null,tag:tag||null},count:entries.length,balanceCents:balance,incomeCents:p.income,expenseCents:p.expense,entries});
    }
@@ -761,10 +839,11 @@ const server=http.createServer(async(req,res)=>{
   }
   let user=sessionUser(sessions.get(sid));
   if(!user&&sid)sessions.delete(sid);
-  // 已登录 Kratos 的成员访问首页或 /api/me 时自动建立本地会话（其余请求不触发 whoami）。
-  if(!user&&req.method==='GET'&&KRATOS_ENABLED&&(url.pathname==='/'||url.pathname==='/api/me'))user=await kratosAutoLogin(req,res);
-  if(req.method==='GET'&&url.pathname==='/')return serveStatic(req,res,path.join(BASE,'index.html'),'text/html; charset=utf-8','no-cache');
-  if(req.method==='GET'&&url.pathname==='/app.js')return serveStatic(req,res,path.join(BASE,'app.js'),'text/javascript; charset=utf-8','no-cache');
+  // 已登录 Kratos 的成员访问首页、/api/me 或 /api/bootstrap 时自动建立本地会话（其余请求不触发 whoami）。
+  if(!user&&req.method==='GET'&&KRATOS_ENABLED&&(url.pathname==='/'||url.pathname==='/api/me'||url.pathname==='/api/bootstrap'))user=await kratosAutoLogin(req,res);
+  if(req.method==='GET'&&url.pathname==='/')return serveIndex(req,res);
+  // 带版本号的 app.js（版本号由首页注入）可长期强缓存；不带版本号时仍每次验证。
+  if(req.method==='GET'&&url.pathname==='/app.js')return serveStatic(req,res,path.join(BASE,'app.js'),'text/javascript; charset=utf-8',url.searchParams.has('v')?'public, max-age=31536000, immutable':'no-cache');
   if(req.method==='GET'&&['/vendor/pdf.mjs','/vendor/pdf.worker.mjs'].includes(url.pathname)){
    const file=vendorFile(path.join('build',url.pathname.endsWith('worker.mjs')?'pdf.worker.mjs':'pdf.mjs'));
    if(!file)return send(res,503,{error:'PDF viewer dependency missing; place vendor/ or node_modules/pdfjs-dist next to the binary'});
@@ -778,6 +857,9 @@ const server=http.createServer(async(req,res)=>{
   }
   if(req.method==='GET'&&url.pathname==='/api/setup-status')return send(res,200,{setup:db.prepare('SELECT count(*) n FROM users').get().n===0});
   if(req.method==='GET'&&url.pathname==='/api/config'){res.setHeader('cache-control','no-store');return send(res,200,{kratos:{enabled:KRATOS_ENABLED},geetest:{enabled:GEETEST_ENABLED,captchaId:GEETEST_ENABLED?GEETEST_CAPTCHA_ID:''}});}
+  // 启动请求：一次返回当前用户、已登录时附带首页第一页账单，未登录时附带初始化状态与站点配置，
+  // 省掉 /api/me → /api/ledger（→ /api/setup-status、/api/config）的串行往返；首页在下载 app.js 的同时就发起这个请求。
+  if(req.method==='GET'&&url.pathname==='/api/bootstrap'){res.setHeader('cache-control','no-store');return send(res,200,user?{user:publicUser(user),ledger:ledgerPage(url.searchParams)}:{user:null,setup:db.prepare('SELECT count(*) n FROM users').get().n===0,config:{kratos:{enabled:KRATOS_ENABLED},geetest:{enabled:GEETEST_ENABLED,captchaId:GEETEST_ENABLED?GEETEST_CAPTCHA_ID:''}}});}
   if(req.method==='GET'&&url.pathname==='/api/kratos/login'){
    if(!KRATOS_ENABLED)return send(res,404,{error:'Kratos SSO not enabled'});
    if(!kratosReady()){res.writeHead(302,{location:'/'});return res.end();}
@@ -873,37 +955,20 @@ const server=http.createServer(async(req,res)=>{
    db.prepare('UPDATE api_tokens SET revoked_at=? WHERE id=?').run(new Date().toISOString(),row.id);
    return send(res,200,{});
   }
-  if(req.method==='GET'&&url.pathname==='/api/me'){res.setHeader('cache-control','no-store');const out={role:user.role,name:user.name,via:user.via||'local'};if(user.via==='kratos'&&user.kratosIdentity)out.kratosIdentity=user.kratosIdentity;return send(res,200,out);}
+  if(req.method==='GET'&&url.pathname==='/api/me'){res.setHeader('cache-control','no-store');return send(res,200,publicUser(user));}
   if(req.method==='GET'&&url.pathname==='/api/kratos/settings'){if(user.role!=='admin')return send(res,403,{error:'Admin required'});return send(res,200,{enabled:KRATOS_ENABLED,adminIdentities:kratosAdminIdentities()});}
   if(req.method==='PUT'&&url.pathname==='/api/kratos/settings'){if(user.role!=='admin')return send(res,403,{error:'Admin required'});const b=await readBody(req),list=normalizeKratosAdminList(b.adminIdentities);setSetting('kratos.adminIdentities',JSON.stringify(list));return send(res,200,{adminIdentities:list});}
   if(req.method==='GET'&&url.pathname==='/api/bot/settings'){if(user.role!=='admin')return send(res,403,{error:'Admin required'});return send(res,200,{adminQqs:getBotAdmins(),connected:bot.isConnected()});}
   if(req.method==='PUT'&&url.pathname==='/api/bot/settings'){if(user.role!=='admin')return send(res,403,{error:'Admin required'});const b=await readBody(req);const list=[...new Set((Array.isArray(b.adminQqs)?b.adminQqs:[]).map(x=>String(x).trim()).filter(x=>/^\d{5,12}$/.test(x)))].slice(0,100);setSetting('bot.adminQqs',JSON.stringify(list));return send(res,200,{adminQqs:list});}
-  if(req.method==='GET'&&url.pathname==='/api/ledger'){
-   const from=url.searchParams.get('from')||'0000',to=url.searchParams.get('to')||'9999',operator=(url.searchParams.get('operator')||'').trim(),tag=(url.searchParams.get('tag')||'').trim();
-   let where='deleted=0 AND date>=? AND date<=?',args=[from,to];
-   if(operator){where+=' AND operator=?';args.push(operator);}
-   if(tag){where+=' AND EXISTS (SELECT 1 FROM entry_tags et WHERE et.entry_id=entries.id AND et.tag=?)';args.push(tag);}
-   // 分页参数：page 从 1 开始，pageSize 默认 20、限制在 1~200；统计始终按整个筛选区间计算。
-   const pageSize=Math.min(200,Math.max(1,Number.parseInt(url.searchParams.get('pageSize'),10)||20));
-   const total=db.prepare('SELECT count(*) n FROM entries WHERE '+where).get(...args).n;
-   const pages=Math.max(1,Math.ceil(total/pageSize));
-   const page=Math.min(pages,Math.max(1,Number.parseInt(url.searchParams.get('page'),10)||1));
-   const rows=db.prepare('SELECT id FROM entries WHERE '+where+' ORDER BY date DESC,created_at DESC LIMIT ? OFFSET ?').all(...args,pageSize,(page-1)*pageSize).map(x=>entry(x.id));
-   const p=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE 0 END),0) income,COALESCE(SUM(CASE WHEN kind='expense' THEN amount_cents ELSE 0 END),0) expense FROM entries WHERE "+where).get(...args);
-   const balance=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE -amount_cents END),0) n FROM entries WHERE deleted=0").get().n;
-   const operators=db.prepare("SELECT DISTINCT operator FROM entries WHERE deleted=0 AND operator<>'' ORDER BY operator").all().map(r=>r.operator);
-   const tags=db.prepare("SELECT DISTINCT et.tag FROM entry_tags et JOIN entries e ON e.id=et.entry_id WHERE e.deleted=0 ORDER BY et.tag").all().map(r=>r.tag);
-   return send(res,200,{rows,balanceCents:balance,incomeCents:p.income,expenseCents:p.expense,total,page,pageSize,pages,operators,tags});
-  }
+  // 账单列表（分页，筛选参数 from/to/operator/tag）；/api/stats 为收支统计，只跟随经办人筛选。
+  if(req.method==='GET'&&url.pathname==='/api/ledger')return send(res,200,ledgerPage(url.searchParams));
+  if(req.method==='GET'&&url.pathname==='/api/stats')return send(res,200,ledgerStats(url.searchParams));
   // 一键导出：ZIP 内含「账单.xlsx」（账单表 + 汇总表）与「附件」目录下的全部凭据。
   if(req.method==='GET'&&url.pathname==='/api/export'){
    if(user.role!=='admin')return send(res,403,{error:'Admin required'});
-   const from=url.searchParams.get('from')||'0000',to=url.searchParams.get('to')||'9999',operator=(url.searchParams.get('operator')||'').trim(),tag=(url.searchParams.get('tag')||'').trim();
-   let where='deleted=0 AND date>=? AND date<=?',args=[from,to];
-   if(operator){where+=' AND operator=?';args.push(operator);}
-   if(tag){where+=' AND EXISTS (SELECT 1 FROM entry_tags et WHERE et.entry_id=entries.id AND et.tag=?)';args.push(tag);}
-   const rows=db.prepare('SELECT id FROM entries WHERE '+where+' ORDER BY date ASC,created_at ASC').all(...args).map(x=>entry(x.id));
-   const p=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE 0 END),0) income,COALESCE(SUM(CASE WHEN kind='expense' THEN amount_cents ELSE 0 END),0) expense FROM entries WHERE "+where).get(...args);
+   const f=ledgerWhere(url.searchParams);
+   const rows=entryList(db.prepare('SELECT id FROM entries WHERE '+f.where+' ORDER BY date ASC,created_at ASC').all(...f.args).map(x=>x.id));
+   const p=db.prepare(`SELECT ${sumsSql('')} FROM entries WHERE `+f.where).get(...f.args);
    const balance=db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE -amount_cents END),0) n FROM entries WHERE deleted=0").get().n;
    const used=new Set(),files=[];
    for(const e of rows){
@@ -916,7 +981,7 @@ const server=http.createServer(async(req,res)=>{
     });
     for(const a of e.attachments)files.push({name:a.zipName,path:path.join(FILES,a.file)});
    }
-   const range={from:/^\d{4}-\d{2}-\d{2}$/.test(from)?from:'',to:/^\d{4}-\d{2}-\d{2}$/.test(to)?to:''};
+   const range={from:/^\d{4}-\d{2}-\d{2}$/.test(f.from)?f.from:'',to:/^\d{4}-\d{2}-\d{2}$/.test(f.to)?f.to:''};
    const xlsx=await buildLedgerXlsx(rows,{...range,count:rows.length,incomeCents:p.income,expenseCents:p.expense,balanceCents:balance});
    const ascii=`ledger${range.from?'-'+range.from:''}${range.to?'-'+range.to:''}.zip`;
    const cn=`账单${range.from?'_'+range.from:''}${range.to?'_'+range.to:''}.zip`;
