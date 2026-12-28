@@ -40,7 +40,7 @@ const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const { DatabaseSync } = require('node:sqlite');
 const startBot = require('./bot');
-const { attachmentPath, buildLedgerXlsx, streamZip, zipBuffer, readZip } = require('./export');
+const { attachmentPath, achievementAttachmentPath, buildLedgerXlsx, streamZip, zipBuffer, readZip } = require('./export');
 
 // PDF 预览依赖：优先使用二进制旁边的 vendor/，其次 node_modules/pdfjs-dist。
 const VENDOR_ROOTS = [path.join(BASE, 'vendor'), path.join(BASE, 'node_modules', 'pdfjs-dist')];
@@ -70,13 +70,15 @@ CREATE TABLE IF NOT EXISTS entry_links(id TEXT PRIMARY KEY,entry_id TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS entry_tags(entry_id TEXT NOT NULL REFERENCES entries(id),tag TEXT NOT NULL,created_at TEXT NOT NULL,created_by TEXT NOT NULL,PRIMARY KEY(entry_id,tag));
 CREATE TABLE IF NOT EXISTS achievements(id TEXT PRIMARY KEY,title TEXT NOT NULL,category TEXT NOT NULL DEFAULT '',date TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',link TEXT NOT NULL DEFAULT '',deleted INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,created_by TEXT NOT NULL,updated_at TEXT,updated_by TEXT,deleted_at TEXT,deleted_by TEXT,version INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS entry_achievements(achievement_id TEXT NOT NULL REFERENCES achievements(id),entry_id TEXT NOT NULL REFERENCES entries(id),created_at TEXT NOT NULL,created_by TEXT NOT NULL,PRIMARY KEY(achievement_id,entry_id));
+CREATE TABLE IF NOT EXISTS achievement_attachments(id TEXT PRIMARY KEY,achievement_id TEXT NOT NULL REFERENCES achievements(id),name TEXT NOT NULL,file TEXT NOT NULL,mime TEXT NOT NULL,sha256 TEXT NOT NULL DEFAULT '',size INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS entries_date_idx ON entries(date);
 CREATE INDEX IF NOT EXISTS api_tokens_user_idx ON api_tokens(user_key);
 CREATE INDEX IF NOT EXISTS entry_links_entry_idx ON entry_links(entry_id);
 CREATE INDEX IF NOT EXISTS entry_links_linked_idx ON entry_links(linked_entry_id);
 CREATE INDEX IF NOT EXISTS entry_tags_tag_idx ON entry_tags(tag);
 CREATE INDEX IF NOT EXISTS entry_achievements_entry_idx ON entry_achievements(entry_id);
-CREATE INDEX IF NOT EXISTS achievements_date_idx ON achievements(date);`);
+CREATE INDEX IF NOT EXISTS achievements_date_idx ON achievements(date);
+CREATE INDEX IF NOT EXISTS achievement_attachments_ach_idx ON achievement_attachments(achievement_id);`);
 ensureColumn('attachments', 'sha256', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('attachments', 'size', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('audit', 'prev_hash', 'TEXT');
@@ -273,15 +275,19 @@ function entryTags(id) { return db.prepare('SELECT tag FROM entry_tags WHERE ent
 // 成果（如比赛成绩、项目成果、论文等），可关联多笔收支；关联在账单快照中以便操作记录展示变更。
 function entryAchievements(id) { return db.prepare('SELECT a.id,a.title,a.category,a.date,a.deleted FROM entry_achievements ea JOIN achievements a ON a.id=ea.achievement_id WHERE ea.entry_id=? ORDER BY a.date DESC,a.created_at DESC,a.id').all(id).map(r=>({id:r.id,title:r.title,category:r.category,date:r.date,deleted:!!r.deleted})); }
 function achRow(a) { return {id:a.id,title:a.title,category:a.category,date:a.date,description:a.description,link:a.link,deleted:!!a.deleted,createdAt:a.created_at,createdBy:a.created_by,updatedAt:a.updated_at,updatedBy:a.updated_by,deletedAt:a.deleted_at,deletedBy:a.deleted_by,version:a.version}; }
+function achievementAttachments(id) { return db.prepare('SELECT id,name,file,mime FROM achievement_attachments WHERE achievement_id=? ORDER BY rowid').all(id); }
 function achievementEntries(id) { return db.prepare('SELECT e.id entryId,e.kind,e.amount_cents,e.reason,e.date,e.deleted,e.created_at createdAt,e.created_by createdBy,ea.created_at linkedAt,ea.created_by linkedBy FROM entry_achievements ea JOIN entries e ON e.id=ea.entry_id WHERE ea.achievement_id=? ORDER BY e.date DESC,e.created_at DESC').all(id).map(r=>({entryId:r.entryId,kind:r.kind,amountCents:r.amount_cents,reason:r.reason,date:r.date,deleted:!!r.deleted,createdAt:r.createdAt,createdBy:r.createdBy,linkedAt:r.linkedAt,linkedBy:r.linkedBy})); }
-function achievement(id) { const a=db.prepare('SELECT * FROM achievements WHERE id=?').get(id); if(!a)return null; return {...achRow(a),entries:achievementEntries(id)}; }
+function achievement(id) { const a=db.prepare('SELECT * FROM achievements WHERE id=?').get(id); if(!a)return null; return {...achRow(a),attachments:achievementAttachments(id),entries:achievementEntries(id)}; }
 function achievementList() {
-  const rows=db.prepare('SELECT * FROM achievements WHERE deleted=0 ORDER BY date DESC,created_at DESC,id').all().map(a=>({...achRow(a),entries:[]}));
+  const rows=db.prepare('SELECT * FROM achievements WHERE deleted=0 ORDER BY date DESC,created_at DESC,id').all().map(a=>({...achRow(a),attachments:[],entries:[]}));
   if(!rows.length)return rows;
   const map=new Map(rows.map(a=>[a.id,a]));
   for(const r of db.prepare('SELECT ea.achievement_id,e.id entryId,e.kind,e.amount_cents,e.reason,e.date,e.deleted FROM entry_achievements ea JOIN entries e ON e.id=ea.entry_id ORDER BY e.date DESC,e.created_at DESC').all()){
     const a=map.get(r.achievement_id);if(!a)continue;
     a.entries.push({entryId:r.entryId,kind:r.kind,amountCents:r.amount_cents,reason:r.reason,date:r.date,deleted:!!r.deleted});
+  }
+  for(const r of db.prepare('SELECT achievement_id,id,name,file,mime FROM achievement_attachments ORDER BY rowid').all()){
+    const a=map.get(r.achievement_id);if(a)a.attachments.push({id:r.id,name:r.name,file:r.file,mime:r.mime});
   }
   return rows;
 }
@@ -360,7 +366,8 @@ function aiDocs(base) {
     {method:'GET',path:'/api/ai/ledger',query:{from:'可选，开始日期 YYYY-MM-DD',to:'可选，结束日期 YYYY-MM-DD',tag:'可选，按标签精确筛选，如 团建'},description:'按日期、标签筛选的全部账单（按日期升序）及期间收支合计、当前结余'},
     {method:'GET',path:'/api/ai/entries/{id}',description:'单条账单详情，含凭据元数据与操作历史 history'},
     {method:'GET',path:'/api/ai/entries/{entryId}/receipt/{attachmentId}',description:'下载凭据原始文件（按原 MIME 返回图片或 PDF 二进制，响应头 Content-Disposition 含文件名）'},
-    {method:'GET',path:'/api/ai/achievements',query:{entryId:'可选，只看关联到某条账单的成果'},description:'成果列表（比赛成绩、项目成果等），含关联的账单'},
+    {method:'GET',path:'/api/ai/achievements',query:{entryId:'可选，只看关联到某条账单的成果'},description:'成果列表（比赛成绩、项目成果等），含关联的账单与附件（attachments[].downloadPath）'},
+    {method:'GET',path:'/api/ai/achievements/{achievementId}/attachment/{attachmentId}',description:'下载成果附件原始文件（按原 MIME 返回图片或 PDF 二进制）'},
     {method:'GET',path:'/api/ai/audit',query:{entryId:'可选，只看某条账单',limit:'可选，默认 100，最大 500',offset:'可选，偏移量，默认 0'},description:'操作记录（新增/修改/删除，含前后快照）'}
   ];
   const entryFields={id:'账单编号',kind:'income=收入，expense=支出',amountCents:'金额（分）',amountYuan:'金额（元）',date:'日期 YYYY-MM-DD',reason:'事由',operator:'经办人（支出必填）',note:'备注',tags:'标签列表（字符串数组），如 ["外出参赛","团建"]',achievements:'关联成果列表 [{id,title,category,date,deleted}]，例如比赛成绩',createdAt:'创建时间',createdBy:'登记人',updatedAt:'最近修改时间',updatedBy:'最近修改人',version:'版本号',attachments:'凭据列表 [{id,name,mime,downloadPath}]',links:'关联记录列表 [{id,entryId,kind,amountCents,amountYuan,reason,date,deleted}]，例如支出与对应退款收入的关联'};
@@ -528,12 +535,15 @@ function verifyAuditChain(conn = db) {
 function verifyAttachmentRows(conn, getBuf) {
   const issues = [];
   let checked = 0;
-  for (const r of conn.prepare('SELECT name,file,sha256 FROM attachments').all()) {
+  const rows = [];
+  try { rows.push(...conn.prepare('SELECT name,file,sha256 FROM attachments').all()); } catch {}
+  try { rows.push(...conn.prepare('SELECT name,file,sha256 FROM achievement_attachments').all()); } catch {}
+  for (const r of rows) {
     const buf = getBuf(r.file);
-    if (!buf) { issues.push(`凭据文件缺失：${r.name || r.file}`); continue; }
+    if (!buf) { issues.push(`凭据/附件文件缺失：${r.name || r.file}`); continue; }
     checked++;
-    if (!r.sha256) issues.push(`凭据缺少内容哈希：${r.name || r.file}`);
-    else if (hashBuf(buf) !== r.sha256) issues.push(`凭据文件内容被修改：${r.name || r.file}`);
+    if (!r.sha256) issues.push(`凭据/附件缺少内容哈希：${r.name || r.file}`);
+    else if (hashBuf(buf) !== r.sha256) issues.push(`凭据/附件文件内容被修改：${r.name || r.file}`);
   }
   return { ok: issues.length === 0, checked, issues };
 }
@@ -545,16 +555,18 @@ function computeDigest(conn = db) {
   const attachments = conn.prepare('SELECT id,entry_id,name,file,mime,sha256,size FROM attachments ORDER BY id').all();
   const audit = conn.prepare('SELECT id,entry_id,action,by_user,at,before_state,after_state,prev_hash,hash FROM audit ORDER BY id').all();
   // 兼容旧快照：旧数据库没有关联/标签/成果表且无对应数据时，保持原有摘要计算方式。
-  let links = [], tags = [], achievements = [], entryAchievements = [];
+  let links = [], tags = [], achievements = [], entryAchievements = [], achievementAttachments = [];
   try { links = conn.prepare('SELECT id,entry_id,linked_entry_id,created_at,created_by FROM entry_links ORDER BY id').all(); } catch {}
   try { tags = conn.prepare('SELECT entry_id,tag,created_at,created_by FROM entry_tags ORDER BY entry_id,tag').all(); } catch {}
   try { achievements = conn.prepare('SELECT id,title,category,date,description,link,deleted,created_at,created_by,updated_at,updated_by,deleted_at,deleted_by,version FROM achievements ORDER BY id').all(); } catch {}
   try { entryAchievements = conn.prepare('SELECT achievement_id,entry_id,created_at,created_by FROM entry_achievements ORDER BY achievement_id,entry_id').all(); } catch {}
+  try { achievementAttachments = conn.prepare('SELECT id,achievement_id,name,file,mime,sha256,size FROM achievement_attachments ORDER BY id').all(); } catch {}
   const data = { entries, attachments, audit };
   if (links.length) data.links = links;
   if (tags.length) data.tags = tags;
   if (achievements.length) data.achievements = achievements;
   if (entryAchievements.length) data.entryAchievements = entryAchievements;
+  if (achievementAttachments.length) data.achievementAttachments = achievementAttachments;
   return crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex');
 }
 function localManifest(conn = db) {
@@ -848,8 +860,17 @@ const server=http.createServer(async(req,res)=>{
    }
    if(url.pathname==='/api/ai/achievements'){
     const entryId=(url.searchParams.get('entryId')||'').trim();
-    const rows=achievementList().filter(a=>!entryId||a.entries.some(x=>x.entryId===entryId)).map(a=>({id:a.id,title:a.title,category:a.category,date:a.date,description:a.description,link:a.link,createdAt:a.createdAt,createdBy:a.createdBy,updatedAt:a.updatedAt,updatedBy:a.updatedBy,entries:a.entries.filter(x=>!x.deleted).map(x=>({entryId:x.entryId,kind:x.kind,amountCents:x.amountCents,amountYuan:x.amountCents/100,reason:x.reason,date:x.date}))}));
+    const rows=achievementList().filter(a=>!entryId||a.entries.some(x=>x.entryId===entryId)).map(a=>({id:a.id,title:a.title,category:a.category,date:a.date,description:a.description,link:a.link,createdAt:a.createdAt,createdBy:a.createdBy,updatedAt:a.updatedAt,updatedBy:a.updatedBy,attachments:(a.attachments||[]).map(t=>({id:t.id,name:t.name,mime:attMime(t),downloadPath:`/api/ai/achievements/${a.id}/attachment/${t.id}`})),entries:a.entries.filter(x=>!x.deleted).map(x=>({entryId:x.entryId,kind:x.kind,amountCents:x.amountCents,amountYuan:x.amountCents/100,reason:x.reason,date:x.date}))}));
     return send(res,200,{count:rows.length,achievements:rows});
+   }
+   const aiAchAtt=url.pathname.match(/^\/api\/ai\/achievements\/([\w-]+)\/attachment\/([\w-]+)$/);
+   if(aiAchAtt){
+    const a=achievement(aiAchAtt[1]);if(!a||a.deleted)return send(res,404,{error:'Achievement not found'});
+    const t=a.attachments.find(x=>x.id===aiAchAtt[2]);if(!t)return send(res,404,{error:'Attachment not found'});
+    const file=path.join(FILES,t.file);if(!fs.existsSync(file))return send(res,404,{error:'Attachment file missing'});
+    const name=t.name||t.file,ascii=name.replace(/[^\x20-\x7e]/g,'_').replace(/["\\]/g,'_');
+    res.writeHead(200,{'content-type':attMime(t),'content-length':fs.statSync(file).size,'content-disposition':`attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`,'cache-control':'private, no-store','x-content-type-options':'nosniff'});
+    return fs.createReadStream(file).pipe(res);
    }
    if(url.pathname==='/api/ai/audit'){
     const limit=Math.min(500,Math.max(1,Number.parseInt(url.searchParams.get('limit'),10)||100));
@@ -1032,7 +1053,18 @@ const server=http.createServer(async(req,res)=>{
     for(const a of e.attachments)files.push({name:a.zipName,path:path.join(FILES,a.file)});
    }
    const range={from:/^\d{4}-\d{2}-\d{2}$/.test(f.from)?f.from:'',to:/^\d{4}-\d{2}-\d{2}$/.test(f.to)?f.to:''};
-   const xlsx=await buildLedgerXlsx(rows,{...range,count:rows.length,incomeCents:p.income,expenseCents:p.expense,balanceCents:balance},achievementList());
+   const achievements=achievementList();
+   for(const a of achievements){
+    // 与账单凭据一致：跳过文件已丢失的附件，保证 xlsx 路径与 ZIP 内容一致。
+    a.attachments=(a.attachments||[]).filter(t=>fs.existsSync(path.join(FILES,t.file))).map(t=>{
+     const base=achievementAttachmentPath(a,t);
+     let name=base,n=2;
+     while(used.has(name.toLowerCase())){const dot=base.lastIndexOf('.');name=dot>base.lastIndexOf('/')?`${base.slice(0,dot)}(${n})${base.slice(dot)}`:`${base}(${n})`;n++;}
+     used.add(name.toLowerCase());return {...t,zipName:name};
+    });
+    for(const t of a.attachments)files.push({name:t.zipName,path:path.join(FILES,t.file)});
+   }
+   const xlsx=await buildLedgerXlsx(rows,{...range,count:rows.length,incomeCents:p.income,expenseCents:p.expense,balanceCents:balance},achievements);
    const ascii=`ledger${range.from?'-'+range.from:''}${range.to?'-'+range.to:''}.zip`;
    const cn=`账单${range.from?'_'+range.from:''}${range.to?'_'+range.to:''}.zip`;
    res.writeHead(200,{'content-type':'application/zip','content-disposition':`attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(cn)}`,'cache-control':'no-store','x-content-type-options':'nosniff'});
@@ -1100,13 +1132,18 @@ const server=http.createServer(async(req,res)=>{
   if(req.method==='POST'&&url.pathname==='/api/achievements'){
    if(user.role!=='admin')return send(res,403,{error:'Admin required'});
    const b=await readBody(req),d=normalizeAchievement(b),entryIds=normalizeAchievementEntryIds(b.entryIds);
+   const uploads=(Array.isArray(b.attachments)?b.attachments:[]).map(parseAttachment).filter(Boolean),files=prepareUploads(uploads);
    const id=crypto.randomUUID(),at=new Date().toISOString();
-   transaction(()=>{
-    const beforeMap=new Map(entryIds.map(eid=>[eid,snap(entry(eid))]));
-    db.prepare('INSERT INTO achievements(id,title,category,date,description,link,created_at,created_by) VALUES(?,?,?,?,?,?,?,?)').run(id,d.title,d.category,d.date,d.description,d.link,at,user.name);
-    for(const eid of entryIds)db.prepare('INSERT OR IGNORE INTO entry_achievements(achievement_id,entry_id,created_at,created_by) VALUES(?,?,?,?)').run(id,eid,at,user.name);
-    touchEntriesAfterAchievementChange(entryIds,beforeMap,user,at);
-   });
+   for(const f of files)fs.writeFileSync(path.join(FILES,f.file),f.buf);
+   try{
+    transaction(()=>{
+     const beforeMap=new Map(entryIds.map(eid=>[eid,snap(entry(eid))]));
+     db.prepare('INSERT INTO achievements(id,title,category,date,description,link,created_at,created_by) VALUES(?,?,?,?,?,?,?,?)').run(id,d.title,d.category,d.date,d.description,d.link,at,user.name);
+     for(const f of files)db.prepare('INSERT INTO achievement_attachments(id,achievement_id,name,file,mime,sha256,size) VALUES(?,?,?,?,?,?,?)').run(crypto.randomUUID(),id,f.name,f.file,f.mime,f.sha256,f.size);
+     for(const eid of entryIds)db.prepare('INSERT OR IGNORE INTO entry_achievements(achievement_id,entry_id,created_at,created_by) VALUES(?,?,?,?)').run(id,eid,at,user.name);
+     touchEntriesAfterAchievementChange(entryIds,beforeMap,user,at);
+    });
+   }catch(e){for(const f of files){try{fs.unlinkSync(path.join(FILES,f.file))}catch{}}throw e;}
    scheduleSnapshotPush();
    return send(res,200,achievement(id));
   }
@@ -1114,6 +1151,19 @@ const server=http.createServer(async(req,res)=>{
   if(achMatch&&req.method==='GET'){
    const a=achievement(achMatch[1]);if(!a||a.deleted)return send(res,404,{error:'Achievement not found'});
    return send(res,200,a);
+  }
+  const achAttMatch=url.pathname.match(/^\/api\/achievements\/([\w-]+)\/attachment\/([\w-]+)(\/file)?$/);
+  if(achAttMatch&&req.method==='GET'){
+   const a=achievement(achAttMatch[1]);if(!a||a.deleted)return send(res,404,{error:'Achievement not found'});
+   const t=a.attachments.find(x=>x.id===achAttMatch[2]);if(!t)return send(res,404,{error:'Attachment not found'});
+   const file=path.join(FILES,t.file);if(!fs.existsSync(file))return send(res,404,{error:'Attachment file missing'});
+   if(achAttMatch[3]){
+    const row=db.prepare('SELECT sha256 FROM achievement_attachments WHERE id=? AND achievement_id=?').get(t.id,a.id),etag=row&&row.sha256?`"${row.sha256}"`:'';
+    return streamReceipt(req,res,file,t,{etag:etag||undefined});
+   }
+   if(url.searchParams.get('meta')==='1'){res.setHeader('cache-control','private, no-cache');return send(res,200,{name:t.name,mime:attMime(t),file:`/api/achievements/${a.id}/attachment/${t.id}/file`});}
+   res.setHeader('cache-control','private, no-store');
+   return send(res,200,{name:t.name,mime:attMime(t),data:fs.readFileSync(file).toString('base64')});
   }
   if(achMatch&&req.method==='PATCH'){
    if(user.role!=='admin')return send(res,403,{error:'Admin required'});
@@ -1123,14 +1173,22 @@ const server=http.createServer(async(req,res)=>{
    const curIds=old.entries.map(x=>x.entryId),curSet=new Set(curIds);
    const nextIds=Array.isArray(b.entryIds)?normalizeAchievementEntryIds(b.entryIds):curIds,nextSet=new Set(nextIds);
    const add=nextIds.filter(id=>!curSet.has(id)),remove=curIds.filter(id=>!nextSet.has(id)),affected=[...new Set([...add,...remove])];
+   const oldAttIds=new Set(old.attachments.map(t=>t.id));
+   const removeAttIds=[...new Set((Array.isArray(b.removeAttachmentIds)?b.removeAttachmentIds:[]).map(String))].filter(id=>oldAttIds.has(id));
+   const uploads=(Array.isArray(b.attachments)?b.attachments:[]).map(parseAttachment).filter(Boolean),files=prepareUploads(uploads);
    const at=new Date().toISOString();
-   transaction(()=>{
-    const beforeMap=new Map(affected.map(eid=>[eid,snap(entry(eid))]));
-    db.prepare('UPDATE achievements SET title=?,category=?,date=?,description=?,link=?,updated_at=?,updated_by=?,version=version+1 WHERE id=?').run(d.title,d.category,d.date,d.description,d.link,at,user.name,old.id);
-    for(const eid of remove)db.prepare('DELETE FROM entry_achievements WHERE achievement_id=? AND entry_id=?').run(old.id,eid);
-    for(const eid of add)db.prepare('INSERT OR IGNORE INTO entry_achievements(achievement_id,entry_id,created_at,created_by) VALUES(?,?,?,?)').run(old.id,eid,at,user.name);
-    touchEntriesAfterAchievementChange(affected,beforeMap,user,at);
-   });
+   for(const f of files)fs.writeFileSync(path.join(FILES,f.file),f.buf);
+   try{
+    transaction(()=>{
+     const beforeMap=new Map(affected.map(eid=>[eid,snap(entry(eid))]));
+     db.prepare('UPDATE achievements SET title=?,category=?,date=?,description=?,link=?,updated_at=?,updated_by=?,version=version+1 WHERE id=?').run(d.title,d.category,d.date,d.description,d.link,at,user.name,old.id);
+     for(const eid of remove)db.prepare('DELETE FROM entry_achievements WHERE achievement_id=? AND entry_id=?').run(old.id,eid);
+     for(const eid of add)db.prepare('INSERT OR IGNORE INTO entry_achievements(achievement_id,entry_id,created_at,created_by) VALUES(?,?,?,?)').run(old.id,eid,at,user.name);
+     for(const id of removeAttIds)db.prepare('DELETE FROM achievement_attachments WHERE id=? AND achievement_id=?').run(id,old.id);
+     for(const f of files)db.prepare('INSERT INTO achievement_attachments(id,achievement_id,name,file,mime,sha256,size) VALUES(?,?,?,?,?,?,?)').run(crypto.randomUUID(),old.id,f.name,f.file,f.mime,f.sha256,f.size);
+     touchEntriesAfterAchievementChange(affected,beforeMap,user,at);
+    });
+   }catch(e){for(const f of files){try{fs.unlinkSync(path.join(FILES,f.file))}catch{}}throw e;}
    scheduleSnapshotPush();
    return send(res,200,achievement(old.id));
   }

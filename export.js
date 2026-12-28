@@ -166,6 +166,11 @@ function attachmentPath(e, a) {
   return a.zipName || `${entryFolder(e)}/${safeName(a.name) || safeName(a.file) || 'file'}`;
 }
 
+function achievementAttachmentPath(a, att) {
+  const folder = `成果附件/${a.date}_${safeName(a.title).slice(0, 24) || '成果'}_${String(a.id).slice(0, 8)}`;
+  return att.zipName || `${folder}/${safeName(att.name) || safeName(att.file) || 'file'}`;
+}
+
 function colName(i) {
   let s = '';
   for (i += 1; i > 0; i = Math.floor((i - 1) / 26)) s = String.fromCharCode(65 + (i - 1) % 26) + s;
@@ -231,8 +236,8 @@ function ledgerSheetXml(entries) {
 }
 
 function achievementSheetXml(achievements) {
-  const head = ['名称', '类别', '日期', '说明', '链接', '关联账单'];
-  const widths = [28, 14, 12, 48, 40, 56];
+  const head = ['名称', '类别', '日期', '说明', '链接', '关联账单', '附件（ZIP 内路径）'];
+  const widths = [28, 14, 12, 48, 40, 56, 52];
   const rows = [`<row r="1">${head.map((h, i) => cellText(colName(i) + '1', h, 1)).join('')}</row>`];
   (achievements || []).forEach((a, idx) => {
     const r = idx + 2;
@@ -244,12 +249,13 @@ function achievementSheetXml(achievements) {
       cellText(`D${r}`, a.description, 3),
       cellText(`E${r}`, a.link),
       cellText(`F${r}`, entries, 3),
+      cellText(`G${r}`, (a.attachments || []).map(t => achievementAttachmentPath(a, t)).join('\n'), 3),
     ].join('')}</row>`);
   });
   const last = Math.max(1, (achievements || []).length + 1);
   const cols = widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('');
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:F${last}"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${cols}</cols><sheetData>${rows.join('')}</sheetData><autoFilter ref="A1:F${last}"/><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>`;
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:G${last}"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${cols}</cols><sheetData>${rows.join('')}</sheetData><autoFilter ref="A1:G${last}"/><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>`;
 }
 
 function summarySheetXml(s) {
@@ -324,4 +330,4 @@ function readZip(buf) {
   return files;
 }
 
-module.exports = { safeName, entryFolder, attachmentPath, buildLedgerXlsx, zipBuffer, readZip, streamZip };
+module.exports = { safeName, entryFolder, attachmentPath, achievementAttachmentPath, buildLedgerXlsx, zipBuffer, readZip, streamZip };
