@@ -68,11 +68,15 @@ CREATE TABLE IF NOT EXISTS api_tokens(id TEXT PRIMARY KEY,user_key TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS replica_reports(source TEXT PRIMARY KEY,digest TEXT NOT NULL,audit_count INTEGER NOT NULL,audit_head TEXT NOT NULL DEFAULT '',reported_at TEXT NOT NULL,received_at TEXT NOT NULL,remote_addr TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS entry_links(id TEXT PRIMARY KEY,entry_id TEXT NOT NULL REFERENCES entries(id),linked_entry_id TEXT NOT NULL REFERENCES entries(id),created_at TEXT NOT NULL,created_by TEXT NOT NULL,UNIQUE(entry_id,linked_entry_id));
 CREATE TABLE IF NOT EXISTS entry_tags(entry_id TEXT NOT NULL REFERENCES entries(id),tag TEXT NOT NULL,created_at TEXT NOT NULL,created_by TEXT NOT NULL,PRIMARY KEY(entry_id,tag));
+CREATE TABLE IF NOT EXISTS achievements(id TEXT PRIMARY KEY,title TEXT NOT NULL,category TEXT NOT NULL DEFAULT '',date TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',link TEXT NOT NULL DEFAULT '',deleted INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,created_by TEXT NOT NULL,updated_at TEXT,updated_by TEXT,deleted_at TEXT,deleted_by TEXT,version INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS entry_achievements(achievement_id TEXT NOT NULL REFERENCES achievements(id),entry_id TEXT NOT NULL REFERENCES entries(id),created_at TEXT NOT NULL,created_by TEXT NOT NULL,PRIMARY KEY(achievement_id,entry_id));
 CREATE INDEX IF NOT EXISTS entries_date_idx ON entries(date);
 CREATE INDEX IF NOT EXISTS api_tokens_user_idx ON api_tokens(user_key);
 CREATE INDEX IF NOT EXISTS entry_links_entry_idx ON entry_links(entry_id);
 CREATE INDEX IF NOT EXISTS entry_links_linked_idx ON entry_links(linked_entry_id);
-CREATE INDEX IF NOT EXISTS entry_tags_tag_idx ON entry_tags(tag);`);
+CREATE INDEX IF NOT EXISTS entry_tags_tag_idx ON entry_tags(tag);
+CREATE INDEX IF NOT EXISTS entry_achievements_entry_idx ON entry_achievements(entry_id);
+CREATE INDEX IF NOT EXISTS achievements_date_idx ON achievements(date);`);
 ensureColumn('attachments', 'sha256', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('attachments', 'size', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('audit', 'prev_hash', 'TEXT');
@@ -266,14 +270,50 @@ function normalizeTags(input) {
   return out;
 }
 function entryTags(id) { return db.prepare('SELECT tag FROM entry_tags WHERE entry_id=? ORDER BY tag').all(id).map(r=>r.tag); }
-function entry(id) { const e=db.prepare('SELECT * FROM entries WHERE id=?').get(id); if(!e)return null; return {id:e.id,kind:e.kind,amountCents:e.amount_cents,reason:e.reason,date:e.date,note:e.note,operator:e.operator,deleted:!!e.deleted,createdAt:e.created_at,createdBy:e.created_by,updatedAt:e.updated_at,updatedBy:e.updated_by,deletedAt:e.deleted_at,deletedBy:e.deleted_by,version:e.version,attachments:db.prepare('SELECT id,name,file,mime FROM attachments WHERE entry_id=?').all(id),links:entryLinks(id),tags:entryTags(id)}; }
+// 成果（如比赛成绩、项目成果、论文等），可关联多笔收支；关联在账单快照中以便操作记录展示变更。
+function entryAchievements(id) { return db.prepare('SELECT a.id,a.title,a.category,a.date,a.deleted FROM entry_achievements ea JOIN achievements a ON a.id=ea.achievement_id WHERE ea.entry_id=? ORDER BY a.date DESC,a.created_at DESC,a.id').all(id).map(r=>({id:r.id,title:r.title,category:r.category,date:r.date,deleted:!!r.deleted})); }
+function achRow(a) { return {id:a.id,title:a.title,category:a.category,date:a.date,description:a.description,link:a.link,deleted:!!a.deleted,createdAt:a.created_at,createdBy:a.created_by,updatedAt:a.updated_at,updatedBy:a.updated_by,deletedAt:a.deleted_at,deletedBy:a.deleted_by,version:a.version}; }
+function achievementEntries(id) { return db.prepare('SELECT e.id entryId,e.kind,e.amount_cents,e.reason,e.date,e.deleted,e.created_at createdAt,e.created_by createdBy,ea.created_at linkedAt,ea.created_by linkedBy FROM entry_achievements ea JOIN entries e ON e.id=ea.entry_id WHERE ea.achievement_id=? ORDER BY e.date DESC,e.created_at DESC').all(id).map(r=>({entryId:r.entryId,kind:r.kind,amountCents:r.amount_cents,reason:r.reason,date:r.date,deleted:!!r.deleted,createdAt:r.createdAt,createdBy:r.createdBy,linkedAt:r.linkedAt,linkedBy:r.linkedBy})); }
+function achievement(id) { const a=db.prepare('SELECT * FROM achievements WHERE id=?').get(id); if(!a)return null; return {...achRow(a),entries:achievementEntries(id)}; }
+function achievementList() {
+  const rows=db.prepare('SELECT * FROM achievements WHERE deleted=0 ORDER BY date DESC,created_at DESC,id').all().map(a=>({...achRow(a),entries:[]}));
+  if(!rows.length)return rows;
+  const map=new Map(rows.map(a=>[a.id,a]));
+  for(const r of db.prepare('SELECT ea.achievement_id,e.id entryId,e.kind,e.amount_cents,e.reason,e.date,e.deleted FROM entry_achievements ea JOIN entries e ON e.id=ea.entry_id ORDER BY e.date DESC,e.created_at DESC').all()){
+    const a=map.get(r.achievement_id);if(!a)continue;
+    a.entries.push({entryId:r.entryId,kind:r.kind,amountCents:r.amount_cents,reason:r.reason,date:r.date,deleted:!!r.deleted});
+  }
+  return rows;
+}
+function normalizeAchievement(b) {
+  const single=v=>stripCtrl(v??'').trim();
+  const title=single(b.title).slice(0,120);
+  if(!title)throw Error('请填写成果名称');
+  const date=String(b.date??'').trim();
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(date))throw Error('请填写有效的成果日期');
+  const category=single(b.category).slice(0,30);
+  const description=String(b.description??'').replace(/\r\n?/g,'\n').split('\n').map(s=>stripCtrl(s).trimEnd()).join('\n').trim().slice(0,2000);
+  let link=String(b.link??'').trim().slice(0,500);
+  if(link){ if(!/^https?:\/\//i.test(link))link='https://'+link; if(/\s/.test(link))throw Error('成果链接格式不正确'); }
+  return {title,category,date,description,link};
+}
+function normalizeAchievementEntryIds(input) {
+  const raw=Array.isArray(input)?input:[];
+  const ids=[...new Set(raw.map(x=>String(x||'')).filter(Boolean))].slice(0,200);
+  return ids.filter(id=>{const e=db.prepare('SELECT deleted FROM entries WHERE id=?').get(id);return !!(e&&!e.deleted);});
+}
+function touchEntriesAfterAchievementChange(ids, beforeMap, user, at) {
+  for(const id of ids){ if(!beforeMap.has(id))continue; db.prepare('UPDATE entries SET updated_at=?,updated_by=?,version=version+1 WHERE id=?').run(at,user.name,id); const before=beforeMap.get(id),after=snap(entry(id)); if(after!==before)appendAudit(id,'update',user.name,at,before,after); }
+}
+function entry(id) { const e=db.prepare('SELECT * FROM entries WHERE id=?').get(id); if(!e)return null; return {id:e.id,kind:e.kind,amountCents:e.amount_cents,reason:e.reason,date:e.date,note:e.note,operator:e.operator,deleted:!!e.deleted,createdAt:e.created_at,createdBy:e.created_by,updatedAt:e.updated_at,updatedBy:e.updated_by,deletedAt:e.deleted_at,deletedBy:e.deleted_by,version:e.version,attachments:db.prepare('SELECT id,name,file,mime FROM attachments WHERE entry_id=?').all(id),links:entryLinks(id),tags:entryTags(id),achievements:entryAchievements(id)}; }
 // 批量读取账单（列表、导出用）：每 400 条一批、每批 4 条查询，代替逐条各查 4 次；字段与 entry() 一致，顺序与 ids 相同。
 function entryList(ids) {
   const out = [];
   for (let i = 0; i < ids.length; i += 400) {
     const part = ids.slice(i, i + 400), ph = part.map(() => '?').join(','), found = new Map();
-    for (const e of db.prepare(`SELECT * FROM entries WHERE id IN (${ph})`).all(...part)) found.set(e.id, {id:e.id,kind:e.kind,amountCents:e.amount_cents,reason:e.reason,date:e.date,note:e.note,operator:e.operator,deleted:!!e.deleted,createdAt:e.created_at,createdBy:e.created_by,updatedAt:e.updated_at,updatedBy:e.updated_by,deletedAt:e.deleted_at,deletedBy:e.deleted_by,version:e.version,attachments:[],links:[],tags:[]});
+    for (const e of db.prepare(`SELECT * FROM entries WHERE id IN (${ph})`).all(...part)) found.set(e.id, {id:e.id,kind:e.kind,amountCents:e.amount_cents,reason:e.reason,date:e.date,note:e.note,operator:e.operator,deleted:!!e.deleted,createdAt:e.created_at,createdBy:e.created_by,updatedAt:e.updated_at,updatedBy:e.updated_by,deletedAt:e.deleted_at,deletedBy:e.deleted_by,version:e.version,attachments:[],links:[],tags:[],achievements:[]});
     for (const a of db.prepare(`SELECT entry_id,id,name,file,mime FROM attachments WHERE entry_id IN (${ph}) ORDER BY rowid`).all(...part)) { const e = found.get(a.entry_id); if (e) e.attachments.push({id:a.id,name:a.name,file:a.file,mime:a.mime}); }
+    for (const r of db.prepare(`SELECT ea.entry_id,a.id,a.title,a.category,a.date,a.deleted FROM entry_achievements ea JOIN achievements a ON a.id=ea.achievement_id WHERE ea.entry_id IN (${ph}) ORDER BY a.date DESC,a.created_at DESC,a.id`).all(...part)) { const e = found.get(r.entry_id); if (e) e.achievements.push({id:r.id,title:r.title,category:r.category,date:r.date,deleted:!!r.deleted}); }
     // 关联记录：链接两端任一端在本批中就各取一行（owner 为本批中的账单，e 为对端）。
     for (const r of db.prepare(`SELECT l.id linkId,l.created_at createdAt,l.created_by createdBy,l.entry_id owner,e.id,e.kind,e.amount_cents,e.reason,e.date,e.deleted FROM entry_links l JOIN entries e ON e.id=l.linked_entry_id WHERE l.entry_id IN (${ph}) UNION ALL SELECT l.id,l.created_at,l.created_by,l.linked_entry_id,e.id,e.kind,e.amount_cents,e.reason,e.date,e.deleted FROM entry_links l JOIN entries e ON e.id=l.entry_id WHERE l.linked_entry_id IN (${ph}) ORDER BY createdAt,linkId`).all(...part, ...part)) {
       const e = found.get(r.owner); if (e) e.links.push({id:r.linkId,entryId:r.id,kind:r.kind,amountCents:r.amountCents,reason:r.reason,date:r.date,deleted:!!r.deleted,createdAt:r.createdAt,createdBy:r.createdBy});
@@ -299,7 +339,7 @@ function apiToken(t) {
   return row;
 }
 function aiEntry(e) {
-  return {id:e.id,kind:e.kind,amountCents:e.amountCents,amountYuan:e.amountCents/100,reason:e.reason,date:e.date,note:e.note,operator:e.operator,tags:e.tags||[],createdAt:e.createdAt,createdBy:e.createdBy,updatedAt:e.updatedAt,updatedBy:e.updatedBy,version:e.version,attachments:e.attachments.map(a=>({id:a.id,name:a.name,mime:attMime(a),downloadPath:`/api/ai/entries/${e.id}/receipt/${a.id}`})),links:(e.links||[]).map(l=>({id:l.id,entryId:l.entryId,kind:l.kind,amountCents:l.amountCents,amountYuan:l.amountCents/100,reason:l.reason,date:l.date,deleted:l.deleted}))};
+  return {id:e.id,kind:e.kind,amountCents:e.amountCents,amountYuan:e.amountCents/100,reason:e.reason,date:e.date,note:e.note,operator:e.operator,tags:e.tags||[],achievements:(e.achievements||[]).map(a=>({id:a.id,title:a.title,category:a.category,date:a.date,deleted:a.deleted})),createdAt:e.createdAt,createdBy:e.createdBy,updatedAt:e.updatedAt,updatedBy:e.updatedBy,version:e.version,attachments:e.attachments.map(a=>({id:a.id,name:a.name,mime:attMime(a),downloadPath:`/api/ai/entries/${e.id}/receipt/${a.id}`})),links:(e.links||[]).map(l=>({id:l.id,entryId:l.entryId,kind:l.kind,amountCents:l.amountCents,amountYuan:l.amountCents/100,reason:l.reason,date:l.date,deleted:l.deleted}))};
 }
 function aiHistory(entryId) {
   return db.prepare('SELECT action,by_user by,at,before_state,after_state FROM audit WHERE entry_id=? ORDER BY id').all(entryId).map(a=>({action:a.action,by:a.by,at:a.at,before:a.before_state?JSON.parse(a.before_state):null,after:a.after_state?JSON.parse(a.after_state):null}));
@@ -320,9 +360,10 @@ function aiDocs(base) {
     {method:'GET',path:'/api/ai/ledger',query:{from:'可选，开始日期 YYYY-MM-DD',to:'可选，结束日期 YYYY-MM-DD',tag:'可选，按标签精确筛选，如 团建'},description:'按日期、标签筛选的全部账单（按日期升序）及期间收支合计、当前结余'},
     {method:'GET',path:'/api/ai/entries/{id}',description:'单条账单详情，含凭据元数据与操作历史 history'},
     {method:'GET',path:'/api/ai/entries/{entryId}/receipt/{attachmentId}',description:'下载凭据原始文件（按原 MIME 返回图片或 PDF 二进制，响应头 Content-Disposition 含文件名）'},
+    {method:'GET',path:'/api/ai/achievements',query:{entryId:'可选，只看关联到某条账单的成果'},description:'成果列表（比赛成绩、项目成果等），含关联的账单'},
     {method:'GET',path:'/api/ai/audit',query:{entryId:'可选，只看某条账单',limit:'可选，默认 100，最大 500',offset:'可选，偏移量，默认 0'},description:'操作记录（新增/修改/删除，含前后快照）'}
   ];
-  const entryFields={id:'账单编号',kind:'income=收入，expense=支出',amountCents:'金额（分）',amountYuan:'金额（元）',date:'日期 YYYY-MM-DD',reason:'事由',operator:'经办人（支出必填）',note:'备注',tags:'标签列表（字符串数组），如 ["外出参赛","团建"]',createdAt:'创建时间',createdBy:'登记人',updatedAt:'最近修改时间',updatedBy:'最近修改人',version:'版本号',attachments:'凭据列表 [{id,name,mime,downloadPath}]',links:'关联记录列表 [{id,entryId,kind,amountCents,amountYuan,reason,date,deleted}]，例如支出与对应退款收入的关联'};
+  const entryFields={id:'账单编号',kind:'income=收入，expense=支出',amountCents:'金额（分）',amountYuan:'金额（元）',date:'日期 YYYY-MM-DD',reason:'事由',operator:'经办人（支出必填）',note:'备注',tags:'标签列表（字符串数组），如 ["外出参赛","团建"]',achievements:'关联成果列表 [{id,title,category,date,deleted}]，例如比赛成绩',createdAt:'创建时间',createdBy:'登记人',updatedAt:'最近修改时间',updatedBy:'最近修改人',version:'版本号',attachments:'凭据列表 [{id,name,mime,downloadPath}]',links:'关联记录列表 [{id,entryId,kind,amountCents,amountYuan,reason,date,deleted}]，例如支出与对应退款收入的关联'};
   const examples={curl:[
     `curl -H "Authorization: Bearer <token>" "${base}/api/ai/ledger?from=2026-01-01&to=2026-12-31"`,
     `curl -H "Authorization: Bearer <token>" "${base}/api/ai/entries/<id>"`,
@@ -503,13 +544,17 @@ function computeDigest(conn = db) {
   const entries = conn.prepare('SELECT id,kind,amount_cents,reason,date,note,operator,deleted,created_at,created_by,updated_at,updated_by,deleted_at,deleted_by,version FROM entries ORDER BY id').all();
   const attachments = conn.prepare('SELECT id,entry_id,name,file,mime,sha256,size FROM attachments ORDER BY id').all();
   const audit = conn.prepare('SELECT id,entry_id,action,by_user,at,before_state,after_state,prev_hash,hash FROM audit ORDER BY id').all();
-  // 兼容旧快照：旧数据库没有关联/标签表且无对应数据时，保持原有摘要计算方式。
-  let links = [], tags = [];
+  // 兼容旧快照：旧数据库没有关联/标签/成果表且无对应数据时，保持原有摘要计算方式。
+  let links = [], tags = [], achievements = [], entryAchievements = [];
   try { links = conn.prepare('SELECT id,entry_id,linked_entry_id,created_at,created_by FROM entry_links ORDER BY id').all(); } catch {}
   try { tags = conn.prepare('SELECT entry_id,tag,created_at,created_by FROM entry_tags ORDER BY entry_id,tag').all(); } catch {}
+  try { achievements = conn.prepare('SELECT id,title,category,date,description,link,deleted,created_at,created_by,updated_at,updated_by,deleted_at,deleted_by,version FROM achievements ORDER BY id').all(); } catch {}
+  try { entryAchievements = conn.prepare('SELECT achievement_id,entry_id,created_at,created_by FROM entry_achievements ORDER BY achievement_id,entry_id').all(); } catch {}
   const data = { entries, attachments, audit };
   if (links.length) data.links = links;
   if (tags.length) data.tags = tags;
+  if (achievements.length) data.achievements = achievements;
+  if (entryAchievements.length) data.entryAchievements = entryAchievements;
   return crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex');
 }
 function localManifest(conn = db) {
@@ -801,6 +846,11 @@ const server=http.createServer(async(req,res)=>{
     }
     return send(res,200,{...aiEntry(e),history:aiHistory(e.id)});
    }
+   if(url.pathname==='/api/ai/achievements'){
+    const entryId=(url.searchParams.get('entryId')||'').trim();
+    const rows=achievementList().filter(a=>!entryId||a.entries.some(x=>x.entryId===entryId)).map(a=>({id:a.id,title:a.title,category:a.category,date:a.date,description:a.description,link:a.link,createdAt:a.createdAt,createdBy:a.createdBy,updatedAt:a.updatedAt,updatedBy:a.updatedBy,entries:a.entries.filter(x=>!x.deleted).map(x=>({entryId:x.entryId,kind:x.kind,amountCents:x.amountCents,amountYuan:x.amountCents/100,reason:x.reason,date:x.date}))}));
+    return send(res,200,{count:rows.length,achievements:rows});
+   }
    if(url.pathname==='/api/ai/audit'){
     const limit=Math.min(500,Math.max(1,Number.parseInt(url.searchParams.get('limit'),10)||100));
     const offset=Math.max(0,Number.parseInt(url.searchParams.get('offset'),10)||0);
@@ -982,7 +1032,7 @@ const server=http.createServer(async(req,res)=>{
     for(const a of e.attachments)files.push({name:a.zipName,path:path.join(FILES,a.file)});
    }
    const range={from:/^\d{4}-\d{2}-\d{2}$/.test(f.from)?f.from:'',to:/^\d{4}-\d{2}-\d{2}$/.test(f.to)?f.to:''};
-   const xlsx=await buildLedgerXlsx(rows,{...range,count:rows.length,incomeCents:p.income,expenseCents:p.expense,balanceCents:balance});
+   const xlsx=await buildLedgerXlsx(rows,{...range,count:rows.length,incomeCents:p.income,expenseCents:p.expense,balanceCents:balance},achievementList());
    const ascii=`ledger${range.from?'-'+range.from:''}${range.to?'-'+range.to:''}.zip`;
    const cn=`账单${range.from?'_'+range.from:''}${range.to?'_'+range.to:''}.zip`;
    res.writeHead(200,{'content-type':'application/zip','content-disposition':`attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(cn)}`,'cache-control':'no-store','x-content-type-options':'nosniff'});
@@ -1041,6 +1091,58 @@ const server=http.createServer(async(req,res)=>{
     db.prepare('UPDATE entries SET updated_at=?,updated_by=?,version=version+1 WHERE id IN (?,?)').run(at,user.name,a.id,otherId);
     appendAudit(a.id,'update',user.name,at,beforeA,snap(entry(a.id)));
     if(o)appendAudit(o.id,'update',user.name,at,beforeB,snap(entry(o.id)));
+   });
+   scheduleSnapshotPush();
+   return send(res,200,{});
+  }
+  // 成果（比赛成绩、项目成果等）：所有登录用户可查看，管理员可添加、编辑、删除，并可关联多笔收支。
+  if(req.method==='GET'&&url.pathname==='/api/achievements')return send(res,200,{achievements:achievementList()});
+  if(req.method==='POST'&&url.pathname==='/api/achievements'){
+   if(user.role!=='admin')return send(res,403,{error:'Admin required'});
+   const b=await readBody(req),d=normalizeAchievement(b),entryIds=normalizeAchievementEntryIds(b.entryIds);
+   const id=crypto.randomUUID(),at=new Date().toISOString();
+   transaction(()=>{
+    const beforeMap=new Map(entryIds.map(eid=>[eid,snap(entry(eid))]));
+    db.prepare('INSERT INTO achievements(id,title,category,date,description,link,created_at,created_by) VALUES(?,?,?,?,?,?,?,?)').run(id,d.title,d.category,d.date,d.description,d.link,at,user.name);
+    for(const eid of entryIds)db.prepare('INSERT OR IGNORE INTO entry_achievements(achievement_id,entry_id,created_at,created_by) VALUES(?,?,?,?)').run(id,eid,at,user.name);
+    touchEntriesAfterAchievementChange(entryIds,beforeMap,user,at);
+   });
+   scheduleSnapshotPush();
+   return send(res,200,achievement(id));
+  }
+  const achMatch=url.pathname.match(/^\/api\/achievements\/([\w-]+)$/);
+  if(achMatch&&req.method==='GET'){
+   const a=achievement(achMatch[1]);if(!a||a.deleted)return send(res,404,{error:'Achievement not found'});
+   return send(res,200,a);
+  }
+  if(achMatch&&req.method==='PATCH'){
+   if(user.role!=='admin')return send(res,403,{error:'Admin required'});
+   const old=achievement(achMatch[1]);if(!old||old.deleted)return send(res,404,{error:'Achievement not found'});
+   const b=await readBody(req);
+   const d=normalizeAchievement({title:b.title===undefined?old.title:b.title,category:b.category===undefined?old.category:b.category,date:b.date===undefined?old.date:b.date,description:b.description===undefined?old.description:b.description,link:b.link===undefined?old.link:b.link});
+   const curIds=old.entries.map(x=>x.entryId),curSet=new Set(curIds);
+   const nextIds=Array.isArray(b.entryIds)?normalizeAchievementEntryIds(b.entryIds):curIds,nextSet=new Set(nextIds);
+   const add=nextIds.filter(id=>!curSet.has(id)),remove=curIds.filter(id=>!nextSet.has(id)),affected=[...new Set([...add,...remove])];
+   const at=new Date().toISOString();
+   transaction(()=>{
+    const beforeMap=new Map(affected.map(eid=>[eid,snap(entry(eid))]));
+    db.prepare('UPDATE achievements SET title=?,category=?,date=?,description=?,link=?,updated_at=?,updated_by=?,version=version+1 WHERE id=?').run(d.title,d.category,d.date,d.description,d.link,at,user.name,old.id);
+    for(const eid of remove)db.prepare('DELETE FROM entry_achievements WHERE achievement_id=? AND entry_id=?').run(old.id,eid);
+    for(const eid of add)db.prepare('INSERT OR IGNORE INTO entry_achievements(achievement_id,entry_id,created_at,created_by) VALUES(?,?,?,?)').run(old.id,eid,at,user.name);
+    touchEntriesAfterAchievementChange(affected,beforeMap,user,at);
+   });
+   scheduleSnapshotPush();
+   return send(res,200,achievement(old.id));
+  }
+  if(achMatch&&req.method==='DELETE'){
+   if(user.role!=='admin')return send(res,403,{error:'Admin required'});
+   const old=achievement(achMatch[1]);if(!old)return send(res,404,{error:'Achievement not found'});
+   if(old.deleted)return send(res,200,{});
+   const affected=[...new Set(old.entries.map(x=>x.entryId))],at=new Date().toISOString();
+   transaction(()=>{
+    const beforeMap=new Map(affected.map(eid=>[eid,snap(entry(eid))]));
+    db.prepare('UPDATE achievements SET deleted=1,deleted_at=?,deleted_by=? WHERE id=?').run(at,user.name,old.id);
+    touchEntriesAfterAchievementChange(affected,beforeMap,user,at);
    });
    scheduleSnapshotPush();
    return send(res,200,{});

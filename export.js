@@ -190,24 +190,25 @@ const STYLES = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="3"><font><sz val="11"/><name val="等线"/><family val="2"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="等线"/><family val="2"/></font><font><b/><sz val="14"/><name val="等线"/><family val="2"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF176B50"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="5"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="center"/></xf><xf numFmtId="2" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`;
 
 const CONTENT_TYPES = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`;
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet3.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`;
 
 const ROOT_RELS = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`;
 
 const WORKBOOK = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="账单" sheetId="1" r:id="rId1"/><sheet name="汇总" sheetId="2" r:id="rId2"/></sheets></workbook>`;
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="账单" sheetId="1" r:id="rId1"/><sheet name="汇总" sheetId="2" r:id="rId2"/><sheet name="成果" sheetId="3" r:id="rId3"/></sheets></workbook>`;
 
 const WORKBOOK_RELS = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`;
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`;
 
 function ledgerSheetXml(entries) {
-  const head = ['日期', '类型', '金额（元）', '事由', '经办人', '备注', '登记人', '凭据（ZIP 内附件路径）', '记录编号', '标签', '关联记录'];
-  const widths = [12, 8, 12, 30, 14, 32, 16, 52, 38, 22, 44];
+  const head = ['日期', '类型', '金额（元）', '事由', '经办人', '备注', '登记人', '凭据（ZIP 内附件路径）', '记录编号', '标签', '关联记录', '关联成果'];
+  const widths = [12, 8, 12, 30, 14, 32, 16, 52, 38, 22, 44, 36];
   const rows = [`<row r="1">${head.map((h, i) => cellText(colName(i) + '1', h, 1)).join('')}</row>`];
   entries.forEach((e, idx) => {
     const r = idx + 2;
     const links = (e.links || []).map(l => `${l.kind === 'income' ? '收入' : '支出'} ${(l.amountCents / 100).toFixed(2)} ${l.date} ${l.reason} [${String(l.entryId).slice(0, 8)}]${l.deleted ? '（已删除）' : ''}`).join('\n');
+    const achievements = (e.achievements || []).map(a => `${a.title}${a.date ? '（' + a.date + '）' : ''}${a.deleted ? '（已删除）' : ''}`).join('\n');
     rows.push(`<row r="${r}">${[
       cellText(`A${r}`, e.date),
       cellText(`B${r}`, e.kind === 'income' ? '收入' : '支出'),
@@ -220,12 +221,35 @@ function ledgerSheetXml(entries) {
       cellText(`I${r}`, e.id),
       cellText(`J${r}`, (e.tags || []).join('\n'), 3),
       cellText(`K${r}`, links, 3),
+      cellText(`L${r}`, achievements, 3),
     ].join('')}</row>`);
   });
   const last = Math.max(1, entries.length + 1);
   const cols = widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('');
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:K${last}"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${cols}</cols><sheetData>${rows.join('')}</sheetData><autoFilter ref="A1:K${last}"/><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>`;
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:L${last}"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${cols}</cols><sheetData>${rows.join('')}</sheetData><autoFilter ref="A1:L${last}"/><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>`;
+}
+
+function achievementSheetXml(achievements) {
+  const head = ['名称', '类别', '日期', '说明', '链接', '关联账单'];
+  const widths = [28, 14, 12, 48, 40, 56];
+  const rows = [`<row r="1">${head.map((h, i) => cellText(colName(i) + '1', h, 1)).join('')}</row>`];
+  (achievements || []).forEach((a, idx) => {
+    const r = idx + 2;
+    const entries = (a.entries || []).map(e => `${e.kind === 'income' ? '收入' : '支出'} ${(e.amountCents / 100).toFixed(2)} ${e.date} ${e.reason} [${String(e.entryId).slice(0, 8)}]${e.deleted ? '（已删除）' : ''}`).join('\n');
+    rows.push(`<row r="${r}">${[
+      cellText(`A${r}`, a.title, 3),
+      cellText(`B${r}`, a.category),
+      cellText(`C${r}`, a.date),
+      cellText(`D${r}`, a.description, 3),
+      cellText(`E${r}`, a.link),
+      cellText(`F${r}`, entries, 3),
+    ].join('')}</row>`);
+  });
+  const last = Math.max(1, (achievements || []).length + 1);
+  const cols = widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('');
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:F${last}"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${cols}</cols><sheetData>${rows.join('')}</sheetData><autoFilter ref="A1:F${last}"/><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>`;
 }
 
 function summarySheetXml(s) {
@@ -247,13 +271,13 @@ function summarySheetXml(s) {
     rows.push(`<row r="${r}">${cellText(`A${r}`, label, 4)}${cell}</row>`);
   });
   const noteRow = items.length + 4;
-  rows.push(`<row r="${noteRow}">${cellText(`A${noteRow}`, '说明', 4)}${cellText(`B${noteRow}`, '附件保存在 ZIP 内的「附件」目录，按账单分文件夹；「凭据」列即对应路径。', 3)}</row>`);
+  rows.push(`<row r="${noteRow}">${cellText(`A${noteRow}`, '说明', 4)}${cellText(`B${noteRow}`, '附件保存在 ZIP 内的「附件」目录，按账单分文件夹；「凭据」列即对应路径；「成果」表列出各成果及其关联账单。', 3)}</row>`);
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="1" width="18" customWidth="1"/><col min="2" max="2" width="64" customWidth="1"/></cols><sheetData>${rows.join('')}</sheetData><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>`;
 }
 
-// entries 的顺序即导出行顺序；summary 提供筛选范围与合计。
-async function buildLedgerXlsx(entries, summary) {
+// entries 的顺序即导出行顺序；summary 提供筛选范围与合计；achievements 写入「成果」表。
+async function buildLedgerXlsx(entries, summary, achievements = []) {
   const exportedAt = new Date().toLocaleString('zh-CN', { hour12: false });
   return zipBuffer([
     { name: '[Content_Types].xml', data: Buffer.from(CONTENT_TYPES) },
@@ -263,6 +287,7 @@ async function buildLedgerXlsx(entries, summary) {
     { name: 'xl/styles.xml', data: Buffer.from(STYLES) },
     { name: 'xl/worksheets/sheet1.xml', data: Buffer.from(ledgerSheetXml(entries)) },
     { name: 'xl/worksheets/sheet2.xml', data: Buffer.from(summarySheetXml({ ...summary, exportedAt })) },
+    { name: 'xl/worksheets/sheet3.xml', data: Buffer.from(achievementSheetXml(achievements)) },
   ]);
 }
 
